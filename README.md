@@ -106,6 +106,15 @@ Where the emulator keeps it: Ryujinx `bis/user/save/<id>/0`; yuzu `nand/user/sav
 | NVN, the Switch's graphics API, implemented on Metal | `runtime/src/gfx_*.m`, `nvn.c` |
 | Shaders: translated on the device with Ryujinx's shader translator and SPIRV-Cross, compiled ahead of time into the app | `runtime/xlat/`, `runtime/src/shader_xlat.m` |
 
+## Downloading a GitHub Actions build
+
+Open [Build iOS IPA](../../actions/workflows/build-ipa.yml), select **Run workflow** on `main`, then open the completed run. Pushes to `main` that change build inputs also trigger a build. Download **Tomodachi-iOS-<run number>** under **Artifacts** and unzip it within 14 days.
+
+- **tomodachi.nxport** goes in the Packager folder with your own dump and keys. Follow the installation steps above to create your playable IPA locally.
+- **Tomodachi-base.ipa** contains the ad-hoc signed iOS runtime with empty game slots. It cannot run the game on its own.
+
+The workflow uses an Apple Silicon macOS runner. It omits the optional launcher music and requires no signing secrets, game dump or keys.
+
 ## Building from source
 
 Requirements: macOS on Apple Silicon, the Xcode Command Line Tools, the [.NET 10 SDK](https://dotnet.microsoft.com),
