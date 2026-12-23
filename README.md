@@ -56,10 +56,24 @@ briefly; after that they load from the cache.
 **Import a save from an emulator:** in the launcher, **Settings › Islands › Import a save…**, choose the save folder
 (or a `.zip` of it), then the island to put it in. Ryujinx, yuzu and its forks, and Checkpoint / JKSV backups all work:
 pick the emulator's whole save folder, the app finds the right one (it must be for *Tomodachi Life: Living the
-Dream*, `010051F0207B2000`). The island it replaces is kept in the app's folder as `save-before-import-<time>`. If the
+Dream*, `010051F0207B2000`). The island it replaces is kept in the app's folder as `save-before-import-<UUID>`. If the
 file picker doesn't open files in your setup, put the save in **Files › Tomodachi › Import** and choose *Use the
 Import folder*.
 Where the emulator keeps it: Ryujinx `bis/user/save/<id>/0`; yuzu `nand/user/save/0000000000000000/<user id>/010051F0207B2000`.
+
+### Controls and performance
+
+- Open **Settings › Controls & Feedback › Controls** or tap the **…** button during gameplay. Use **On-screen controller** to move buttons, resize them, adjust opacity or switch between Auto, Off and Always. Auto hides the overlay when a physical controller is active. Direct gestures stay available.
+- Pair an extended gamepad to select it, test inputs and change the mapping. Controller models sharing an Apple product category share one saved layout. Button prompts show the game action. Changing prompt visibility requires reopening the app.
+- Open **Settings › Graphics › Performance & Mods** for CPU scheduling, texture budget, audio buffer and the experimental 60 FPS target. Performance mode lowers resolution to 540p. Quality uses 720p. A higher target may cause uneven frame pacing or extra heat.
+- **Import JSON…** adds a settings mod. Tap its name to activate it, select **Disable mods** to restore your settings, or swipe to delete it. Changes apply on a fresh start. Try the [60 FPS example](ios/60fps.json). A mod can override any subset of the settings below. Only one mod is active at a time. The importer accepts JSON profiles up to 16 KiB for the exact title and display version.
+
+| JSON key | Accepted values |
+|---|---|
+| `fps` | 30, 60 |
+| `cpu` | system, balanced, interactive |
+| `textureMB` | 512, 700, 896 |
+| `audioMs` | 20, 40, 80 |
 
 ### Updates, news and feedback
 
@@ -68,7 +82,7 @@ Where the emulator keeps it: Ryujinx `bis/user/save/<id>/0`; yuzu `nand/user/sav
   the [releases](../../releases) and rebuild with the Packager (your saves stay).
 - The **feedback** button sends a bug report, crash report or suggestion with the game log (never your saves). After a
   crash the launcher offers to send one. Reports are rate limited.
-- **Settings › Feedback › Respect silent mode** is off by default: the game plays even with the phone on silent. Turn
+- **Settings › Controls & Feedback › Respect silent mode** is off by default: the game plays even with the phone on silent. Turn
   it on to let the silent switch mute it.
 
 ## Features

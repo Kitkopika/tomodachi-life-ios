@@ -14,6 +14,7 @@
 
 #include "nxrt.h"
 #include "audio_out.h"
+#include "audio_pacing.h"
 
 #define RING_FRAMES 16384                 // stereo sample frames (~340 ms); power of two
 static float g_ring[RING_FRAMES * 2];
@@ -104,7 +105,7 @@ int nx_audio_out_open(void) {
     const char *e = getenv("NXRT_AUDIO");
     int want = e ? atoi(e) != 0 : !getenv("NXRT_HEADLESS");
     const char *lat = getenv("NXRT_AUDIO_LATENCY_MS");   // queued audio before a write blocks
-    g_target = (uint32_t)((lat ? atoi(lat) : 40) * 48);
+    g_target = nx_latency_frames(lat);
     g_have_device = want && open_device();
     const char *wav = getenv("NXRT_AUDIO_WAV");          // capture of everything the renderer outputs
     if (wav && (g_wav = fopen(wav, "wb"))) wav_header();
@@ -155,14 +156,39 @@ void nx_audio_out_write(const float *stereo, uint32_t frames) {
         }
         return;
     }
-    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
-    while (w - atomic_load_explicit(&g_rpos, memory_order_acquire) + frames > g_target) usleep(1000);
-    for (uint32_t i = 0; i < frames; i++) {
-        uint64_t k = (w + i) & (RING_FRAMES - 1);
-        g_ring[2 * k] = stereo[2 * i];
-        g_ring[2 * k + 1] = stereo[2 * i + 1];
+    extern volatile int g_gfx_background;
+    static NxDrain drain;
+    while (frames) {
+        uint32_t chunk = frames < g_target ? frames : g_target;
+        uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+        uint64_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+        int was_stalled = drain.stalled;
+        int state = nx_drain_check(&drain, now_ns(), r, g_gfx_background, w - r + chunk > g_target);
+        if (state == NX_WAIT) { usleep(1000); continue; }
+        if (state == NX_DROP) {
+            // Preserve pacing without overwriting queued samples. Retry on every batch.
+            if (!was_stalled) {
+                nx_log("audio: no device progress for 500 ms, pacing on host clock");
+                // Interruptions can leave RemoteIO stopped even after returning to the foreground.
+                UInt32 running = 0, size = sizeof running;
+                if (!AudioUnitGetProperty(g_unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global,
+                                          0, &running, &size) && !running) {
+                    OSStatus rc = AudioOutputUnitStart(g_unit);
+                    if (rc) nx_log("audio: device restart failed (%d)", (int)rc);
+                }
+            }
+            usleep((unsigned)((uint64_t)chunk * 1000000 / 48000));
+        } else {
+            for (uint32_t i = 0; i < chunk; i++) {
+                uint64_t k = (w + i) & (RING_FRAMES - 1);
+                g_ring[2 * k] = stereo[2 * i];
+                g_ring[2 * k + 1] = stereo[2 * i + 1];
+            }
+            atomic_store_explicit(&g_wpos, w + chunk, memory_order_release);
+        }
+        stereo += 2 * chunk;
+        frames -= chunk;
     }
-    atomic_store_explicit(&g_wpos, w + frames, memory_order_release);
 }
 
 uint64_t nx_audio_out_underruns(void) { return atomic_load(&g_underruns); }

@@ -256,7 +256,6 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     uint64_t fa = (uint64_t)si->si_addr;
     int gfx_wp_fault(uintptr_t a);
     if ((sig == SIGSEGV || sig == SIGBUS) && gfx_wp_fault((uintptr_t)fa)) return;   // write-tracked texture storage
-    nx_crash_marker_write();
     if (g_nobjs && (sig == SIGSEGV || sig == SIGBUS) && obj_fault(ss, fa)) return;
     // NXRT_WATCH_READ=1: the page is fully protected; log each distinct PC that touches it, then open
     // the page until the re-arm thread protects it again (1 ms).
@@ -339,6 +338,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         mprotect((void *)g_watch_page, 0x4000, PROT_READ | PROT_WRITE);
         return;                                              // retry the write
     }
+    nx_crash_marker_write();  // handled watchpoints above are not fatal
     char pc[64], lr[64];
     where(pc, sizeof pc, (uint64_t)__darwin_arm_thread_state64_get_pc(*ss));
     where(lr, sizeof lr, (uint64_t)__darwin_arm_thread_state64_get_lr(*ss));

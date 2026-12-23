@@ -4,7 +4,7 @@
 # Needs the .NET 10 SDK (DOTNET=...) and, for iOS, an iPhoneOS SDK (SDK=..., also used as the NativeAOT sysroot).
 DOTNET  ?= dotnet
 RID     ?= osx-arm64
-SDK     ?= $(HOME)/sdks/iPhoneOS16.5.sdk
+SDK     ?= $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo $(HOME)/sdks/iPhoneOS16.5.sdk)
 MINIOS  ?= 16.4
 BUILD    = build/$(RID)
 NUGET   ?= $(HOME)/.nuget/packages
@@ -33,13 +33,13 @@ CS       = $(wildcard *.cs) $(shell find ../../third_party/ryujinx-shader -name 
 
 all: $(BUILD)/libnxxlat.a
 
-$(BUILD)/aot/NxXlat.a: $(CS) NxXlat.csproj
+$(BUILD)/aot/NxXlat.a: $(CS) NxXlat.csproj Makefile
 	$(DOTNET) publish NxXlat.csproj -c Release -r $(RID) $(AOTARGS) -o $(BUILD)/aot
 
-$(BUILD)/sc/%.o: $(SCDIR)/%.cpp
+$(BUILD)/sc/%.o: $(SCDIR)/%.cpp $(wildcard $(SCDIR)/*.h $(SCDIR)/*.hpp) Makefile
 	@mkdir -p $(BUILD)/sc
 	clang++ $(TARGET) -std=c++17 -O2 -c -o $@ $<
-$(BUILD)/sc/xlat_msl.o: xlat_msl.cpp $(SCDIR)/main.cpp
+$(BUILD)/sc/xlat_msl.o: xlat_msl.cpp $(SCDIR)/main.cpp $(wildcard $(SCDIR)/*.h $(SCDIR)/*.hpp) Makefile
 	@mkdir -p $(BUILD)/sc
 	clang++ $(TARGET) -std=c++17 -O2 -Wno-everything -c -o $@ xlat_msl.cpp
 

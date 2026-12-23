@@ -4,7 +4,7 @@
 #   make pack   -> build/tomodachi.nxport, the port pack for the packager app (nx-packager): the base app, the patch
 #                  (../port, from tools/nxrecomp/mkpack.py) and nxport.json (the game version it needs).
 #   make sim    -> build-sim/..., the same for the iOS Simulator (Xcode's SDK: SIMDEV).
-SDK     ?= $(HOME)/sdks/iPhoneOS16.5.sdk
+SDK     ?= $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo $(HOME)/sdks/iPhoneOS16.5.sdk)
 TRIPLE  ?= arm64-apple-ios16.4
 CC       = clang
 ARCH     = -target $(TRIPLE) -mcpu=apple-a14 -isysroot $(SDK)   # A14 and later (the 6 GB iPhones start at A14)
@@ -18,7 +18,7 @@ FRAMEWORKS = -framework UIKit -framework Metal $(if $(findstring simulator,$(TRI
 EMBED_PY = ../tools/nxrecomp/embed.py
 LAYOUT   = ../port/layout.json
 BUILD   ?= build
-SIMDEV  ?= /Volumes/Xcode/Xcode.app/Contents/Developer
+SIMDEV  ?= $(shell xcode-select -p)
 APP      = $(BUILD)/Payload/nxrt.app
 # On-device shader translator (../runtime/xlat)
 XRID     = $(if $(findstring simulator,$(TRIPLE)),iossimulator-arm64,ios-arm64)
@@ -34,14 +34,15 @@ sim:
 $(SDK):
 	@echo "iPhoneOS SDK missing: $(SDK) (https://github.com/theos/sdks/releases, iPhoneOS16.5.sdk.tar.xz into ~/sdks)"; exit 1
 
-$(XLAT)/libnxxlat.a:
+.PHONY: check-xlat
+$(XLAT)/libnxxlat.a: check-xlat
 	$(MAKE) -C ../runtime/xlat RID=$(XRID) SDK=$(SDK)
 
 $(BUILD)/image.s: $(EMBED_PY) $(LAYOUT)
 	@mkdir -p $(BUILD)
 	/usr/bin/python3 $(EMBED_PY) --empty $(LAYOUT) $@
 
-$(BUILD)/nxrt: $(SDK) $(SRCS) $(BUILD)/image.s $(XLAT)/libnxxlat.a $(wildcard ../runtime/include/*.h ../runtime/src/*.h)
+$(BUILD)/nxrt: $(SDK) $(SRCS) $(BUILD)/image.s $(XLAT)/libnxxlat.a $(wildcard ../runtime/include/*.h ../runtime/src/*.h ../runtime/src/ios/*.h)
 	$(CC) $(CFLAGS) -fobjc-arc -o $@ $(SRCS) $(BUILD)/image.s $(FRAMEWORKS) $(XLAT)/libnxxlat.a $(XLAT)/nxxlat-boot.o \
 	  -lc++ -licucore $$(/usr/bin/python3 $(EMBED_PY) --ldflags)
 
@@ -51,7 +52,7 @@ $(APP): $(BUILD)/nxrt Info.plist nxrt.entitlements $(wildcard icon/*.png) $(wild
 	rm -rf $(BUILD)/Payload
 	mkdir -p $(APP)/music
 	cp $(BUILD)/nxrt Info.plist $(APP)/
-	cp music/*.m4a $(APP)/music/
+	if [ -n "$(wildcard music/*.m4a)" ]; then cp music/*.m4a $(APP)/music/; fi
 	cp icon/AppIcon60x60*.png icon/AppIcon76x76*.png icon/AppIcon83.5x83.5*.png $(APP)/
 	if [ -n "$(findstring simulator,$(TRIPLE))" ]; then \
 	  plutil -replace CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' $(APP)/Info.plist; \
@@ -63,7 +64,7 @@ $(APP): $(BUILD)/nxrt Info.plist nxrt.entitlements $(wildcard icon/*.png) $(wild
 
 # The port pack: a zip of Payload/ (the base app), nxport.json and the patch.
 pack: $(BUILD)/tomodachi.nxport
-$(BUILD)/tomodachi.nxport: $(APP) ../port/nxport.in.json ../port/modules.json $(LAYOUT) $(wildcard ../port/patches/* ../port/modules/*)
+$(BUILD)/tomodachi.nxport: $(APP) ../port/mknxport.py ../runtime/src/game_profile.h ../port/nxport.in.json ../port/modules.json $(LAYOUT) $(wildcard ../port/patches/* ../port/modules/*)
 	rm -rf $(BUILD)/pack && mkdir -p $(BUILD)/pack
 	/usr/bin/python3 ../port/mknxport.py ../port $(VERSION) $(BUILD)/pack/nxport.json
 	cp -R ../port/patches ../port/modules $(BUILD)/pack/

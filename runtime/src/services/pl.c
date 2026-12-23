@@ -111,7 +111,14 @@ static void load_fonts(void) {
         uint32_t *in = (uint32_t *)f, n = (uint32_t)(sz / 4);
         uint32_t key = in[0] ^ 0x18029a7fu;               // LE view of 7f 9a 02 18
         if (key != 0x06186249u) nx_log("pl:u: %s: unexpected key %#x", g_fonts[i].file, key);
+        uint32_t length = swap32(in[1] ^ key);
+        if (!length || length > n * 4 - 8) {
+            nx_log("pl:u: invalid size for %s", g_fonts[i].file);
+            free(f);
+            continue;
+        }
         uint32_t *out = malloc(n * 4);
+        if (!out) { free(f); continue; }
         for (uint32_t k = 0; k < n; k++) out[k] = in[k] ^ key;
         out[1] = in[1];
         nx_shmem_write(g_shm, at, out, n * 4);
@@ -136,7 +143,11 @@ static void load_fonts(void) {
 }
 
 static void request_load(SvcObj *o, IpcReq *rq, IpcResp *rs) { load_fonts(); }
-static void load_state(SvcObj *o, IpcReq *rq, IpcResp *rs) { load_fonts(); OUT(rs, (uint32_t)1); }  // Loaded
+static void load_state(SvcObj *o, IpcReq *rq, IpcResp *rs) {
+    load_fonts();
+    uint32_t t = IN(uint32_t, 0);
+    OUT(rs, (uint32_t)(t < NFONTS && g_size[t] != 0));
+}
 static void get_size(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     load_fonts();
     uint32_t t = IN(uint32_t, 0);
@@ -155,13 +166,16 @@ static void get_in_order(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     uint32_t n = 0;
     IpcBuf *bufs = rq->num_b ? rq->b : rq->c;
     int nb = rq->num_b ? rq->num_b : rq->num_c;
-    for (int t = 0; t < 6 && nb >= 3; t++, n++) {
-        if ((n + 1) * 4 > bufs[0].size) break;
+    for (int t = 0; t < 6 && nb >= 3; t++) {
+        if (!g_size[t]) continue;
+        size_t need = (n + 1) * 4;
+        if (need > bufs[0].size || need > bufs[1].size || need > bufs[2].size) break;
         ((uint32_t *)bufs[0].addr)[n] = t;
         ((uint32_t *)bufs[1].addr)[n] = g_off[t];
         ((uint32_t *)bufs[2].addr)[n] = g_size[t];
+        n++;
     }
-    OUT(rs, (uint8_t)1);
+    OUT(rs, (uint8_t)(n != 0));
     uint8_t pad[3] = {0};
     ipc_push_raw(rs, pad, 3);
     OUT(rs, n);

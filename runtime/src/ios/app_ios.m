@@ -5,7 +5,8 @@
 // (read in place, remembered as bookmarks). Documents also holds data/save (the save) and nxrt.log.
 // The game code itself is linked into the binary (make embed / embed.py), so no JIT is needed.
 #import <CoreHaptics/CoreHaptics.h>
-#import <GameController/GameController.h>
+#import "controls.h"
+#include "../game_profile.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
@@ -24,20 +25,7 @@ void nx_hid_set_touch(int down, int x, int y);
 void nx_ui_touch2(int type, int id, float x, float y);   // ui_touch.c: 0 down, 1 move, 2 up, 3 cancel, 4 Back
 int nx_ui_flags(void);                                   // bit 0: the game shows a B prompt (show Back)
 int nx_game_width(void);                                 // ui_touch.c: 1280, or the widescreen width (720 high)
-void nx_hid_set_buttons(uint64_t buttons);
-void nx_hid_set_stick(int x, int y);
-
 static void (*g_guest_main)(void);
-static uint64_t g_pad_buttons;   // controller buttons
-static int g_pad_stick[2];       // controller left stick
-
-// Buttons + left stick to hid: the stick's direction bits (16-19, as a real stick sets them) follow the stick in use.
-static void send_stick(void) {
-    int x = g_pad_stick[0], y = g_pad_stick[1];
-    uint64_t dir = (x < -16384 ? 1ull << 16 : 0) | (y > 16384 ? 1ull << 17 : 0) | (x > 16384 ? 1ull << 18 : 0) | (y < -16384 ? 1ull << 19 : 0);
-    nx_hid_set_buttons(g_pad_buttons | dir);
-    nx_hid_set_stick(x, y);
-}
 
 static void *guest_thread(void *arg) {
     g_guest_main();
@@ -130,7 +118,7 @@ static void setup_paths(void) {
     if ([fm fileExistsAtPath:romfs]) setenv("NXRT_ROMFS", romfs.fileSystemRepresentation, 0);
     nx_log("ios: xci %s, keys %s, romfs %s", xci ? xci.UTF8String : "(not chosen)", keys ? keys.UTF8String : "(not chosen)",
            getenv("NXRT_ROMFS") ? getenv("NXRT_ROMFS") : "(the .xci's)");
-    setenv("NXRT_SHADERS", [docs stringByAppendingPathComponent:@"shaders"].fileSystemRepresentation, 0);
+    setenv("NXRT_SHADERS", [docs stringByAppendingPathComponent:@"shaders/" NX_CACHE_VERSION].fileSystemRepresentation, 0);
     setenv("NXRT_HDSHADERS", "0", 0);   // no hand-written shader replacements ship with the app
     // Defaults of the Mac test recipe that the phone needs too (unknown IPC commands answered, engine draw order).
     setenv("NXRT_LENIENT", "1", 0);
@@ -310,6 +298,8 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 @end
 @implementation NxViewController {
     NxView *_game;
+    UIButton *_quick;
+    NSTimer *_fpsTimer;
     UIButton *_back;      // floating Back (glass pill), shown while the game shows a B prompt
     UILabel *_label;
     NSString *_picking;   // "xci" or "keys" while the Files picker is open
@@ -329,7 +319,7 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     _game.multipleTouchEnabled = YES;   // pinch / two-finger camera (ui_touch.c)
     root.multipleTouchEnabled = YES;
     [root addSubview:_game];
-    // No on-screen controller buttons: taps, swipes and pinches go through the game's own prompts and menus
+    // Uncovered taps, swipes and pinches still go through the game menus
     // (ui_touch.c). Back: a glass pill (approved spec: 88x36 pt, radius 18, ultra-thin material + white 0.65 / dark
     // #1C1C1E 0.6 overlay, 0.5 pt white 0.5 border, shadow #000 0.18 r8 y2, chevron + "Back" 15 pt semibold, fade 0.2 s,
     // pressed scale 0.94 in 0.1 s), visible only while the game shows a B prompt.
@@ -358,6 +348,7 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     // Back: top right of the game view, 12 pt inside the safe area
     UIEdgeInsets sa = self.view.safeAreaInsets;
     CGFloat right = MIN(CGRectGetMaxX(_game.frame), b.size.width - sa.right), top = MAX(CGRectGetMinY(_game.frame), sa.top);
+    _quick.frame = CGRectMake((MAX(sa.left, CGRectGetMinX(_game.frame)) + right - 44) / 2, top + 8, 44, 40);
     _back.frame = CGRectMake(right - 12 - 88, top + 12, 88, 36);
     [self.view bringSubviewToFront:_back];
     CGFloat left = MAX(CGRectGetMinX(_game.frame), sa.left);
@@ -378,7 +369,8 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 // Shows / hides Back as the game's B prompt comes and goes (polled 10 times a second).
 - (void)pollBack {
     int f = nx_ui_flags();
-    [self show:_back want:(f & 1) != 0];
+    [self show:_back want:(f & 1) != 0 && !_paused];
+    _quick.hidden = _paused;
     [self show:_islands want:(f & 2) && !_paused && nx_launcher_enabled()];
 }
 - (void)show:(UIButton *)b want:(BOOL)want {
@@ -393,6 +385,7 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 - (void)islandsTap {
     if (_paused) return;
     _paused = YES;
+    nx_controls_playing(NO);
     g_gfx_background = 1;
     [self cancelFingers];
     [self show:_islands want:NO];
@@ -407,11 +400,40 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
         [UIView animateWithDuration:0.3 animations:^{ v.alpha = 1; }];
     });
 }
+- (void)quickControls {
+    if (_paused || self.presentedViewController || _launcher.superview) return;
+    _paused = YES;
+    g_gfx_background = 1;
+    nx_controls_playing(NO);
+    [self cancelFingers];
+    UIViewController *controls = nx_controls_screen();
+    controls.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeControls)];
+    controls.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:nx_launcher_fps_counter() ? @"Hide FPS" : @"Show FPS"
+        style:UIBarButtonItemStylePlain target:self action:@selector(toggleCounter:)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:controls];
+    nav.modalInPresentation = YES;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)toggleCounter:(UIBarButtonItem *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:!nx_launcher_fps_counter() forKey:@"nx.fps"];
+    sender.title = nx_launcher_fps_counter() ? @"Hide FPS" : @"Show FPS";
+}
+- (void)closeControls {
+    [self dismissViewControllerAnimated:YES completion:^{ [self resumeGame]; }];
+}
 - (void)resumeGame {
     _paused = NO;
-    g_gfx_background = 0;
+    nx_controls_playing(YES);
+    g_gfx_background = self.view.window.windowScene.activationState != UISceneActivationStateForegroundActive;
     if (nx_launcher_fps_counter() && !_fps) [self fpsCounter];
-    if (!nx_launcher_fps_counter() && _fps) [_fps removeFromSuperview], _fps = nil;
+    if (!nx_launcher_fps_counter() && _fps) {
+        [_fpsTimer invalidate];
+        _fpsTimer = nil;
+        [_fps removeFromSuperview];
+        _fps = nil;
+    }
     [self.view setNeedsLayout];
     nx_log("ios: game resumed");
 }
@@ -526,7 +548,7 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     extern volatile int g_gfx_frame;
     __block int last = g_gfx_frame;
     __block uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+    _fpsTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
         int f = g_gfx_frame;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         double fps = (f - last) * 1e9 / (double)(now - t0);
@@ -555,6 +577,15 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 }
 - (void)startGame {
     display_defaults();
+    nx_controls_start(self.view, _game);
+    _quick = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_quick setImage:[UIImage systemImageNamed:@"ellipsis.circle.fill"] forState:UIControlStateNormal];
+    _quick.tintColor = UIColor.whiteColor;
+    _quick.backgroundColor = [UIColor colorWithWhite:0 alpha:.45];
+    _quick.layer.cornerRadius = 18;
+    _quick.accessibilityLabel = @"Quick controls";
+    [_quick addTarget:self action:@selector(quickControls) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_quick];
     _started = 2;
     [self.view setNeedsLayout];
     if (_launcher) [self.view bringSubviewToFront:_launcher];   // fades out over the booting game
@@ -574,7 +605,10 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_t t;
-    if (pthread_create(&t, &attr, guest_thread, NULL)) nx_fatal("ios: guest thread");
+    int rc = pthread_create(&t, &attr, guest_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc) nx_fatal("ios: guest thread");
+    pthread_detach(t);
 }
 - (BOOL)prefersStatusBarHidden {
     return YES;
@@ -591,29 +625,30 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 
 // Touch: raw fingers (up to two, numbered in landing order) in game coordinates (nx_game_width() x 720) to the gesture engine
 // (ui_touch.c). Touches outside the game view (the black bars) are ignored.
-- (void)send:(int)type touch:(UITouch *)t id:(int)i {
+- (void)send:(int)type touch:(UITouch *)t finger:(int)i {
     CGSize s = _game.bounds.size;
     if (s.width <= 0 || s.height <= 0) return;
     CGPoint p = [t locationInView:_game];
     nx_ui_touch2(type, i, (float)(p.x / s.width * nx_game_width()), (float)(p.y / s.height * 720));
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_paused) return;
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:_game];
         if (!CGRectContainsPoint(_game.bounds, p)) continue;
         int i = !_t[0] ? 0 : !_t[1] ? 1 : -1;
         if (i < 0) continue;   // a third finger: ignored
         _t[i] = t;
-        [self send:0 touch:t id:i];
+        [self send:0 touch:t finger:i];
     }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (int i = 0; i < 2; i++)
-        if (_t[i] && [touches containsObject:_t[i]]) [self send:1 touch:_t[i] id:i];
+        if (_t[i] && [touches containsObject:_t[i]]) [self send:1 touch:_t[i] finger:i];
 }
 - (void)fingers:(NSSet<UITouch *> *)touches type:(int)type {
     for (int i = 0; i < 2; i++)
-        if (_t[i] && [touches containsObject:_t[i]]) [self send:type touch:_t[i] id:i], _t[i] = nil;
+        if (_t[i] && [touches containsObject:_t[i]]) [self send:type touch:_t[i] finger:i], _t[i] = nil;
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [self fingers:touches type:2];
@@ -627,29 +662,6 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
         if (_t[i]) nx_ui_touch2(3, i, 0, 0), _t[i] = nil;
 }
 @end
-
-// Game controller -> Player 1 (bits as in nn::hid::NpadButton; Nintendo layout: A is the right face button).
-static void poll_controller(GCExtendedGamepad *g) {
-    if (!g) return;
-    uint64_t b = 0;
-    b |= g.buttonB.pressed ? 1ull << 0 : 0;   // east -> A
-    b |= g.buttonA.pressed ? 1ull << 1 : 0;   // south -> B
-    b |= g.buttonY.pressed ? 1ull << 2 : 0;   // north -> X
-    b |= g.buttonX.pressed ? 1ull << 3 : 0;   // west -> Y
-    b |= g.leftShoulder.pressed ? 1ull << 6 : 0;
-    b |= g.rightShoulder.pressed ? 1ull << 7 : 0;
-    b |= g.leftTrigger.pressed ? 1ull << 8 : 0;
-    b |= g.rightTrigger.pressed ? 1ull << 9 : 0;
-    b |= g.buttonMenu.pressed ? 1ull << 10 : 0;
-    b |= g.buttonOptions.pressed ? 1ull << 11 : 0;
-    b |= g.dpad.left.pressed ? 1ull << 12 : 0;
-    b |= g.dpad.up.pressed ? 1ull << 13 : 0;
-    b |= g.dpad.right.pressed ? 1ull << 14 : 0;
-    b |= g.dpad.down.pressed ? 1ull << 15 : 0;
-    g_pad_stick[0] = (int)(g.leftThumbstick.xAxis.value * 32767), g_pad_stick[1] = (int)(g.leftThumbstick.yAxis.value * 32767);
-    g_pad_buttons = b;
-    send_stick();
-}
 
 // The window lives in a scene (Info.plist UIApplicationSceneManifest): apps built with the iOS 27 SDK trap at launch
 // without the scene life cycle (UIApplicationEvaluateRuntimeIssueForNoSceneLife).
@@ -665,12 +677,16 @@ static void poll_controller(GCExtendedGamepad *g) {
 // iOS rejects command buffers from the background (that ended the run with a GPU error): the render thread waits
 // in commit/present while the scene is inactive (also covers Control Center / the app switcher, before backgrounding).
 - (void)sceneWillResignActive:(UIScene *)scene {
+    nx_controls_active(NO);
     g_gfx_background = 1;
     [(NxViewController *)self.window.rootViewController cancelFingers];
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene { nx_session_end(); }   // backgrounded: whatever happens next isn't a crash of ours
 - (void)sceneWillEnterForeground:(UIScene *)scene { nx_session_resume(); }
-- (void)sceneDidBecomeActive:(UIScene *)scene { g_gfx_background = ((NxViewController *)self.window.rootViewController).paused; }
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    nx_controls_active(YES);
+    g_gfx_background = ((NxViewController *)self.window.rootViewController).paused;
+}
 @end
 
 @interface NxAppDelegate : UIResponder <UIApplicationDelegate>
@@ -678,15 +694,7 @@ static void poll_controller(GCExtendedGamepad *g) {
 @implementation NxAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     setup_paths();
-    // Controllers: read the current one on every change (connect, buttons, sticks).
-    [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification object:nil queue:nil
-                                                usingBlock:^(NSNotification *n) {
-        GCController *c = n.object;
-        c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *e) { poll_controller(g); };
-        nx_log("ios: controller connected: %s", c.vendorName.UTF8String ?: "?");
-    }];
-    for (GCController *c in GCController.controllers)
-        c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *e) { poll_controller(g); };
+    nx_controls_init();
     return YES;
 }
 @end

@@ -2,8 +2,11 @@
 // importing is finding that folder and copying it; a .zip is unpacked to a temporary folder first.
 #import "save_import.h"
 #include <zlib.h>
+#include <stdio.h>
+#include <errno.h>
 
-static const char *kGameId = "010051F0207B2000";
+#include "game_profile.h"
+static const char *kGameId = NX_TITLE_ID;
 
 static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t le16(const uint8_t *p) { return p[0] | p[1] << 8; }
@@ -23,6 +26,8 @@ static NSString *unzip(NSString *zip, NSString *dest) {
     unsigned long long total = 0;
     for (unsigned i = 0; i < count; i++) {
         if (p + 46 > n || le32(b + p) != 0x02014b50) return @"That zip file is damaged.";
+        uint32_t crc = le32(b + p + 16);
+        unsigned date = le16(b + p + 14), time = le16(b + p + 12);
         unsigned method = le16(b + p + 10);
         size_t csz = le32(b + p + 20), usz = le32(b + p + 24), nl = le16(b + p + 28), el = le16(b + p + 30), cl = le16(b + p + 32), lo = le32(b + p + 42);
         if (p + 46 + nl > n) return @"That zip file is damaged.";
@@ -36,18 +41,30 @@ static NSString *unzip(NSString *zip, NSString *dest) {
         size_t ds = lo + 30 + le16(b + lo + 26) + le16(b + lo + 28);
         if (ds + csz > n) return @"That zip file is damaged.";
         NSMutableData *out = [NSMutableData dataWithLength:usz];
-        if (method == 0 && csz == usz) memcpy(out.mutableBytes, b + ds, usz);
+        if (method == 0 && csz == usz) { if (usz) memcpy(out.mutableBytes, b + ds, usz); }
         else if (method == 8) {
+            Bytef empty;
             z_stream z = {0};
             if (inflateInit2(&z, -15) != Z_OK) return @"Couldn't unpack the zip file.";
-            z.next_in = (Bytef *)(b + ds), z.avail_in = (uInt)csz, z.next_out = out.mutableBytes, z.avail_out = (uInt)usz;
+            z.next_in = (Bytef *)(b + ds), z.avail_in = (uInt)csz, z.next_out = usz ? out.mutableBytes : &empty, z.avail_out = usz ? (uInt)usz : 1;
             int r = inflate(&z, Z_FINISH);
             inflateEnd(&z);
             if (r != Z_STREAM_END || z.total_out != usz) return @"Couldn't unpack the zip file (damaged?).";
         } else return @"That zip file uses a compression this app can't read.";
+        if (crc32(0, out.bytes, (uInt)usz) != crc) return @"Save ZIP failed its integrity check.";
         NSString *to = [dest stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:to]) return @"The ZIP contains duplicate save entries.";
         [fm createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
         if (![out writeToFile:to atomically:NO]) return @"Couldn't write the unpacked save.";
+        if ([name.lastPathComponent isEqual:@"Mii.sav"]) {
+            NSDateComponents *c = [NSDateComponents new];
+            c.year = 1980 + (date >> 9); c.month = (date >> 5) & 15; c.day = date & 31;
+            c.hour = time >> 11; c.minute = (time >> 5) & 63; c.second = (time & 31) * 2;
+            NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+            NSDate *stamp = [calendar dateFromComponents:c] ?: [NSDate dateWithTimeIntervalSince1970:0];
+            if (![fm setAttributes:@{NSFileModificationDate:stamp} ofItemAtPath:to error:nil])
+                return @"Could not preserve save dates.";
+        }
     }
     return nil;
 }
@@ -94,39 +111,56 @@ NSString *nx_save_import(NSString *source, NSString *slotDir, int *files) {
     NSString *dir = find_save(root, &wrong);
     if (!dir) return finish(wrong ? @"That is another game's save, not Tomodachi Life: Living the Dream's."
                                   : @"No Tomodachi Life save found there (a folder with Mii.sav, Player.sav and Map.sav).");
-    for (NSString *f in @[@"Mii.sav", @"Player.sav"])
-        if ([[fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:f] error:nil] fileSize] == 0)
-            return finish([NSString stringWithFormat:@"%@ is missing or empty in that save.", f]);
-
-    [fm createDirectoryAtPath:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *neu = [slotDir stringByAppendingPathComponent:@"save.importing"];
-    [fm removeItemAtPath:neu error:nil];
-    [fm createDirectoryAtPath:neu withIntermediateDirectories:YES attributes:nil error:nil];
-    int n = 0;
-    NSError *err = nil;
-    for (NSString *rel in [fm enumeratorAtPath:dir]) {
-        if ([rel.pathComponents.firstObject hasPrefix:@"."] || [rel.lastPathComponent hasPrefix:@"."]) continue;   // .DS_Store, emulator metadata
-        NSString *from = [dir stringByAppendingPathComponent:rel], *to = [neu stringByAppendingPathComponent:rel];
-        BOOL d = NO;
-        [fm fileExistsAtPath:from isDirectory:&d];
-        if (d) { [fm createDirectoryAtPath:to withIntermediateDirectories:YES attributes:nil error:nil]; continue; }
-        if (![fm copyItemAtPath:from toPath:to error:&err]) {
-            [fm removeItemAtPath:neu error:nil];
-            return finish([NSString stringWithFormat:@"Couldn't copy the save: %@", err.localizedDescription]);
-        }
-        n++;
-    }
+    // Both directories stay on one volume. The swap turns staging into the old island.
     NSString *save = [slotDir stringByAppendingPathComponent:@"save"];
-    if ([fm fileExistsAtPath:save]) {
-        NSDateFormatter *df = [NSDateFormatter new];
-        df.dateFormat = @"yyyyMMdd-HHmmss";
-        NSString *old = [slotDir stringByAppendingPathComponent:[@"save-before-import-" stringByAppendingString:[df stringFromDate:NSDate.date]]];
-        if (![fm moveItemAtPath:save toPath:old error:&err]) {
-            [fm removeItemAtPath:neu error:nil];
-            return finish([NSString stringWithFormat:@"Couldn't set the old save aside: %@", err.localizedDescription]);
+    NSString *neu = [slotDir stringByAppendingPathComponent:
+        [@"save-before-import-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSError *err = nil;
+    NSURL *base = [NSURL fileURLWithPath:dir isDirectory:YES].URLByResolvingSymlinksInPath;
+    if (![fm createDirectoryAtPath:slotDir withIntermediateDirectories:YES attributes:nil error:&err])
+        return finish(err.localizedDescription);
+    NSString *dst = [NSURL fileURLWithPath:slotDir].URLByResolvingSymlinksInPath.path;
+    if ([dst isEqual:base.path] || [dst hasPrefix:[base.path stringByAppendingString:@"/"]])
+        return finish(@"Choose a save folder outside the destination slot.");
+    if (![fm createDirectoryAtPath:neu withIntermediateDirectories:NO attributes:nil error:&err])
+        return finish(err.localizedDescription);
+    NSString *(^fail)(NSString *) = ^NSString *(NSString *message) {
+        [fm removeItemAtPath:neu error:nil];
+        return finish(message);
+    };
+    int n = 0;
+    __block NSError *walkError = nil;
+    NSDirectoryEnumerator *walk = [fm enumeratorAtURL:base includingPropertiesForKeys:nil
+        options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:^BOOL(NSURL *url, NSError *e) {
+            walkError = e;
+            return NO;
+        }];
+    if (!walk) return fail(@"Could not read the save folder.");
+    for (NSURL *url in walk) {
+        if (![url.path hasPrefix:[base.path stringByAppendingString:@"/"]]) return fail(@"Unexpected save path.");
+        NSString *rel = [url.path substringFromIndex:base.path.length + 1];
+        NSString *to = [neu stringByAppendingPathComponent:rel];
+        NSString *type = [fm attributesOfItemAtPath:url.path error:&err].fileType;
+        if ([type isEqual:NSFileTypeDirectory]) {
+            if (![fm createDirectoryAtPath:to withIntermediateDirectories:YES attributes:nil error:&err])
+                return fail(err.localizedDescription);
+        } else {
+            if (![type isEqual:NSFileTypeRegular]) return fail(@"The save contains an unreadable file or link.");
+            if (![fm copyItemAtPath:url.path toPath:to error:&err]) return fail(err.localizedDescription);
+            n++;
         }
     }
-    if (![fm moveItemAtPath:neu toPath:save error:&err]) return finish([NSString stringWithFormat:@"Couldn't finish the import: %@", err.localizedDescription]);
+    if (walkError) return fail(walkError.localizedDescription);
+    for (NSString *name in @[@"Mii.sav", @"Player.sav", @"Map.sav"]) {
+        NSDictionary *a = [fm attributesOfItemAtPath:[neu stringByAppendingPathComponent:name] error:nil];
+        if (![a.fileType isEqual:NSFileTypeRegular] || !a.fileSize)
+            return fail([NSString stringWithFormat:@"%@ is missing or empty in that save.", name]);
+    }
+    unsigned flags = [fm fileExistsAtPath:save] ? RENAME_SWAP : RENAME_EXCL;
+    if (renamex_np(neu.fileSystemRepresentation, save.fileSystemRepresentation, flags) != 0) {
+        NSError *failure = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        return fail([NSString stringWithFormat:@"Could not install save. %@", failure.localizedDescription]);
+    }
     [fm removeItemAtPath:[slotDir stringByAppendingPathComponent:@"snapshot.jpg"] error:nil];   // the card's picture of the old island
     if (files) *files = n;
     return finish(nil);

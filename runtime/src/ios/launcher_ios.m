@@ -38,6 +38,9 @@
 #include <stdlib.h>
 #include "nxrt.h"
 #import "../save_import.h"
+#import "controls.h"
+#import "performance.h"
+#include "../game_profile.h"
 #import "../app_online.h"
 
 uint8_t *nx_asset_file(const char *name, size_t *n);
@@ -79,7 +82,7 @@ static NSString *slot_title(int slot) {
 // What needs a fresh start when it changes (the FPS counter doesn't).
 static NSString *settings_key(int slot) {
     NSUserDefaults *u = ud();
-    return [NSString stringWithFormat:@"%d|%@|%d|%d|%d", slot, [u stringForKey:kMode], [u boolForKey:kWide], [u boolForKey:kHaptics], [u boolForKey:kSound]];
+    return [NSString stringWithFormat:@"%@|%d|%@|%d|%d|%d", nx_performance_key(), slot, [u stringForKey:kMode], [u boolForKey:kWide], [u boolForKey:kHaptics], [u boolForKey:kSound]];
 }
 
 // Settings > Respect silent mode. Off (default): the audio session is Playback, which ignores the ring/silent switch, so the
@@ -101,6 +104,7 @@ static void apply_settings(int slot) {
     apply_audio_session();
     [NSFileManager.defaultManager createDirectoryAtPath:[dir stringByAppendingPathComponent:@"save"] withIntermediateDirectories:YES attributes:nil error:nil];
     setenv("NXRT_DATA", dir.fileSystemRepresentation, 0);
+    nx_apply_performance();
     setenv("NXRT_MODE", [u stringForKey:kMode].UTF8String, 0);
     if (![u boolForKey:kWide]) setenv("NXRT_WIDE", "1280", 0);
     if (![u boolForKey:kHaptics]) setenv("NXRT_NOHAPTICS", "1", 0);
@@ -316,7 +320,7 @@ static UIImage *slot_snapshot(int slot) {
 }
 static NSString *cache_dir(void) {
     NSString *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    return [c stringByAppendingPathComponent:@"nx-ui"];
+    return [c stringByAppendingPathComponent:@"nx-ui-" NX_CACHE_VERSION];
 }
 static UIImage *png_image(NSString *path, CGFloat scale) {
     NSData *d = [NSData dataWithContentsOfFile:path];
@@ -350,7 +354,8 @@ static NSString *register_font(NSString *path) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *dir = cache_dir(), *stampf = [dir stringByAppendingPathComponent:@"stamp"];
     unsigned long long size = [[fm attributesOfItemAtPath:xci error:nil] fileSize];
-    NSString *stamp = [NSString stringWithFormat:@"v3 %@ %llu", xci.lastPathComponent, size];
+    NSDate *modified = [[fm attributesOfItemAtPath:xci error:nil] fileModificationDate];
+    NSString *stamp = [NSString stringWithFormat:@"v4 %@ %llu %.6f", xci, size, modified.timeIntervalSince1970];
     if (![[NSString stringWithContentsOfFile:stampf encoding:NSUTF8StringEncoding error:nil] isEqualToString:stamp]) {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         [fm removeItemAtPath:dir error:nil];
@@ -486,15 +491,15 @@ static void island_remove_flow(UIViewController *host, int slot, void (^done)(vo
 }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     if (s == 4) return MAX(1, (NSInteger)self.islandSlots.count) + 1;   // the islands (or "No saved islands"), then Import
-    if (s == 2) return 3;
-    return s == 0 || s == 3 || s >= 5 ? 1 : 2;
+    if (s == 2) return 4;
+    return s == 3 || s >= 5 ? 1 : 2;
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
-    return @[@"Graphics", @"Display", @"Feedback", @"Online", @"Islands", @"Game"][s];
+    return @[@"Graphics", @"Display", @"Controls & Feedback", @"Online", @"Islands", @"Game"][s];
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (s == 0) return @"Quality: the game's 720p, sharpened to 1080p. Performance: 540p, sharpened to 1080p; less work per frame, a "
-                       @"little softer. Both run at 30 fps.";
+                       @"little softer. Choose a frame rate in Performance & Mods.";
     if (s == 1) return @"Widescreen fills the whole screen instead of 16:9.";
     if (s == 2) return @"Respect silent mode: off, the game plays even when the phone is on silent; on, the silent switch mutes it. "
                        @"Settings apply when an island starts.";
@@ -512,6 +517,18 @@ static void island_remove_flow(UIViewController *host, int slot, void (^done)(vo
     c.textLabel.font = [NxUI.shared font:17 bold:NO];
     c.textLabel.textColor = navy(1);
     NSUserDefaults *u = ud();
+    if (ip.section == 2 && ip.row == 3) {
+        c.textLabel.text = @"Controls";
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        return c;
+    }
+    if (ip.section == 0 && ip.row == 1) {
+        c.textLabel.text = @"Performance & Mods";
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        return c;
+    }
     if (ip.section == 0) {
         c.textLabel.text = @"Mode";
         UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Quality", @"Performance"]];
@@ -580,6 +597,14 @@ static void island_remove_flow(UIViewController *host, int slot, void (^done)(vo
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == 2 && ip.row == 3) {
+        [self.navigationController pushViewController:nx_controls_screen() animated:YES];
+        return;
+    }
+    if (ip.section == 0 && ip.row == 1) {
+        [self.navigationController pushViewController:nx_performance_screen() animated:YES];
+        return;
+    }
     if (ip.section == 4 && ip.row == MAX(1, (NSInteger)self.islandSlots.count)) { [self importFlow:[tv cellForRowAtIndexPath:ip]]; return; }
     if (ip.section == 4) {
         NSArray<NSNumber *> *slots = self.islandSlots;
@@ -645,15 +670,27 @@ static void island_remove_flow(UIViewController *host, int slot, void (^done)(vo
         BOOL used = slot_info(slot).files > 0;
         NSString *t = used ? [NSString stringWithFormat:@"%@ (replaces it)", slot_title(slot)] : [NSString stringWithFormat:@"%@ (empty)", slot_title(slot)];
         UIAlertAction *act = [UIAlertAction actionWithTitle:t style:used ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-            int n = 0;
-            NSString *why = nx_save_import(src, slot_dir(slot), &n);
-            if (scoped) [scoped stopAccessingSecurityScopedResource];
-            nx_log("launcher: import save %s -> slot %d: %s", src.lastPathComponent.UTF8String, slot, why ? why.UTF8String : "ok");
-            if (why) { alert_ok(self, @"Couldn't import", why); return; }
-            [self.tableView reloadData];
-            if (self.islandsChanged) self.islandsChanged();
-            alert_ok(self, @"Save imported", [NSString stringWithFormat:@"%@ now has your save (%d files).%@", slot_title(slot), n,
-                                              used ? @" The old save was kept in the app's folder." : @""]);
+            UINavigationController *nav = self.navigationController;
+            BOOL modal = nav.modalInPresentation;
+            nav.modalInPresentation = YES;
+            nav.view.userInteractionEnabled = NO;
+            self.title = @"Importing save…";
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                int n = 0;
+                NSString *why = nx_save_import(src, slot_dir(slot), &n);
+                if (scoped) [scoped stopAccessingSecurityScopedResource];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    nav.view.userInteractionEnabled = YES;
+                    nav.modalInPresentation = modal;
+                    self.title = @"Settings";
+                    nx_log("launcher: import save %s -> slot %d: %s", src.lastPathComponent.UTF8String, slot, why ? why.UTF8String : "ok");
+                    if (why) { alert_ok(self, @"Couldn't import", why); return; }
+                    [self.tableView reloadData];
+                    if (self.islandsChanged) self.islandsChanged();
+                    alert_ok(self, @"Save imported", [NSString stringWithFormat:@"%@ now has your save (%d files).%@", slot_title(slot), n,
+                                                      used ? @" The old save was kept in the app's folder." : @""]);
+                });
+            });
         }];
         if (slot == self.runningSlot) act.enabled = NO;
         [a addAction:act];

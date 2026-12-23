@@ -541,6 +541,7 @@ typedef struct {
     int bg_changed;      // set by hash_thread: the storage no longer matches `hash`
     uint32_t bg_next, bg_interval;   // hash_thread pass of the next check; passes between checks
     int bg_volatile;     // the CPU rewrote it before (glyph cache): checked at least every HASH_VOLATILE_INTERVAL passes
+    int sync_hash;       // linear CPU storage that could not be fully protected
     int wp;              // write-tracked storage (wp_*): slot + 1, 0 none
     int last_used;       // last frame it was looked up (texture budget, gfx_texture_trim)
     int created;         // frame the Metal texture was made
@@ -693,6 +694,7 @@ static uint64_t content_hash(uintptr_t lo, uintptr_t hi) {
 // Upload what the pool holds (block-linear) into t, all levels and layers (3D too), except depth/stencil
 // and multisample. Sets m->lo/hi and m->state.
 static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m);
+static int wp_on(void);
 static int wp_arm(TexMeta *m);   // write tracking (below)
 // Time spent in uploads / texture lookups (slow-encode diagnostics, gfx_cmd.m)
 uint64_t g_tex_upload_ns, g_tex_upload_n, g_tex_upload_bytes, g_tex_lookup_ns;
@@ -795,7 +797,14 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         m->lo = (uintptr_t)d->pool_data, m->hi = (uintptr_t)d->pool_data + size;
         m->cpu_pool = (d->pool_flags & 6) != 0;
         m->bg_volatile = 1;   // linear textures are the ones the CPU writes (glyph cache): short hash interval
-        m->wp = wp_arm(m);    // before reading it: writes from here on mark it dirty
+        m->wp = wp_arm(m);    // arm before reading storage
+        // Diagnostic: force a fresh comparison each frame on the glyph atlas only.
+        int atlas = d->w == 4096 && height == 4096 && row == 4096;
+        m->sync_hash = m->cpu_pool && ((!m->wp && wp_on()) || (atlas && getenv("NXRT_CHECK_GLYPHS")));
+        if (atlas && m->sync_hash && !m->wp) {
+            static int warned;
+            if (!warned++) nx_log("gfx: glyph page tracking unavailable, checking atlas once per frame");
+        }
         if (m->cpu_pool) {
             extern volatile int g_gfx_frame;
             m->hash = content_hash(m->lo, m->hi), m->frame_hashed = g_gfx_frame;
@@ -803,6 +812,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         if (!nonzero(d->pool_data, size)) { m->state = TEX_EMPTY; return; }
         m->state = TEX_UPLOADED;
         id<MTLBuffer> lin = [g_dev newBufferWithLength:row * hb options:MTLResourceStorageModeShared];
+        if (!lin) { m->state = TEX_EMPTY; return; }
         for (uint32_t y = 0; y < hb; y++) memcpy((uint8_t *)lin.contents + y * row, d->pool_data + (uint64_t)y * r->x.stride, row);
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         if (bc_decoded(d->format)) {
@@ -885,12 +895,11 @@ static int wp_on(void) {
 }
 // Signal handler (any thread): a write to tracked pages.
 int gfx_wp_fault(uintptr_t a) {
-    int n = g_nwp;
+    int n = __atomic_load_n(&g_nwp, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
-        if (a >= g_wp[i].lo && a < g_wp[i].hi) {
+        if (a >= g_wp[i].lo && a < g_wp[i].hi && (g_wp[i].armed || g_wp[i].dirty)) {
             g_wp[i].dirty = 1, g_wp[i].armed = 0;
-            mprotect((void *)g_wp[i].lo, g_wp[i].hi - g_wp[i].lo, PROT_READ | PROT_WRITE);
-            return 1;
+            return mprotect((void *)g_wp[i].lo, g_wp[i].hi - g_wp[i].lo, PROT_READ | PROT_WRITE) == 0;
         }
     return 0;
 }
@@ -908,7 +917,13 @@ static int wp_arm(TexMeta *m) {
         nx_log("gfx: write-tracking texture storage %#lx-%#lx (%lu KB)", (unsigned long)lo, (unsigned long)hi, (unsigned long)((hi - lo) >> 10));
     }
     g_wp[i].dirty = 0;
-    if (!g_wp[i].armed && !mprotect((void *)lo, hi - lo, PROT_READ)) g_wp[i].armed = 1;
+    if (!g_wp[i].armed) {
+        g_wp[i].armed = 1;
+        if (mprotect((void *)lo, hi - lo, PROT_READ)) {
+            g_wp[i].armed = 0;
+            return 0;
+        }
+    }
     return i + 1;
 }
 
@@ -925,6 +940,11 @@ static int storage_changed(TexMeta *m) {
     // before the GPU wrote the texture (a one-time bake, e.g. Mii face textures), and re-uploading the pool
     // then wiped the bake for good.
     if (m->bg_changed) changed = m->state != TEX_GPU, m->bg_changed = 0;
+    if (!changed && m->sync_hash && (m->state == TEX_UPLOADED || m->state == TEX_EMPTY)
+        && m->frame_hashed != g_gfx_frame) {
+        m->frame_hashed = g_gfx_frame;
+        changed = content_hash(m->lo, m->hi) != m->hash;
+    }
     if (m->wp && g_wp[m->wp - 1].dirty && m->state != TEX_GPU) changed = 1;
     if (m->state == TEX_UPLOADED && m->seq != g_dirty_seq) {
         uint64_t from = g_dirty_seq - m->seq > DIRTY_RING ? g_dirty_seq - DIRTY_RING : m->seq;

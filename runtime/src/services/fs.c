@@ -363,7 +363,9 @@ static void f_read(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     uint64_t off = IN(uint64_t, 8), size = IN(uint64_t, 16);
     IpcBuf *b = &rq->b[0];
     if (size > b->size) size = b->size;
-    ssize_t n = pread(f->fd, (void *)b->addr, size, (off_t)off);
+    ssize_t n;
+    do { n = pread(f->fd, (void *)b->addr, size, (off_t)off); } while (n < 0 && errno == EINTR);
+    if (n < 0) rs->result = errno_result();
     static uint64_t watch;
     static int init;
     if (!init++) { const char *w = getenv("NXRT_WATCH"); watch = w ? strtoull(w, NULL, 16) : 0; }
@@ -376,8 +378,17 @@ static void f_read(SvcObj *o, IpcReq *rq, IpcResp *rs) {
 static void f_write(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     FileState *f = o->state;
     uint64_t off = IN(uint64_t, 8), size = IN(uint64_t, 16);
-    if (pwrite(f->fd, (void *)rq->a[0].addr, size, (off_t)off) != (ssize_t)size) rs->result = 0x2602;
+    if (size > rq->a[0].size) { rs->result = 0x2602; return; }
+    ssize_t written;
+    do { written = pwrite(f->fd, (void *)rq->a[0].addr, size, (off_t)off); } while (written < 0 && errno == EINTR);
+    if (written != (ssize_t)size) { rs->result = 0x2602; return; }
     if (savelog()) dirty(f->path, size);
+}
+static void f_flush(SvcObj *o, IpcReq *rq, IpcResp *rs) {
+    FileState *f = o->state;
+    int rc;
+    do { rc = fsync(f->fd); } while (rc && errno == EINTR);
+    if (rc) rs->result = errno_result();
 }
 static void f_set_size(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     FileState *f = o->state;
@@ -387,7 +398,7 @@ static void f_set_size(SvcObj *o, IpcReq *rq, IpcResp *rs) {
 static void f_get_size(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     FileState *f = o->state;
     struct stat st;
-    fstat(f->fd, &st);
+    if (fstat(f->fd, &st)) { rs->result = errno_result(); return; }
     OUT(rs, (uint64_t)st.st_size);
 }
 
@@ -397,7 +408,13 @@ static void d_read(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     IpcBuf *b = &rq->b[0];
     uint64_t n = 0, max = b->size / 0x310;
     struct dirent *e;
-    while (n < max && (e = readdir(ds->d))) {
+    while (n < max) {
+        errno = 0;
+        e = readdir(ds->d);
+        if (!e) {
+            if (errno) rs->result = errno_result();
+            break;
+        }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         uint8_t *ent = (uint8_t *)b->addr + n * 0x310;
         memset(ent, 0, 0x310);
@@ -405,7 +422,7 @@ static void d_read(SvcObj *o, IpcReq *rq, IpcResp *rs) {
         char p[2100];
         snprintf(p, sizeof p, "%s/%s", ds->path, e->d_name);
         struct stat st;
-        stat(p, &st);
+        if (stat(p, &st)) { rs->result = errno_result(); break; }
         ent[0x304] = S_ISDIR(st.st_mode) ? 0 : 1;
         uint64_t size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
         memcpy(ent + 0x308, &size, 8);
@@ -418,9 +435,12 @@ static void d_count(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     DIR *d = opendir(ds->path);
     uint64_t n = 0;
     struct dirent *e;
-    while (d && (e = readdir(d)))
+    if (!d) { rs->result = errno_result(); return; }
+    errno = 0;
+    while ((e = readdir(d)))
         if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
-    if (d) closedir(d);
+    if (errno) rs->result = errno_result();
+    closedir(d);
     OUT(rs, n);
 }
 
@@ -454,7 +474,7 @@ static const IpcCmd cmds[] = {
     {"IFileSystem", 12, fs_free_space},                   // GetTotalSpaceSize
     {"IFile", 0, f_read},
     {"IFile", 1, f_write},
-    {"IFile", 2, ok},                                     // Flush
+    {"IFile", 2, f_flush},                                // Flush
     {"IFile", 3, f_set_size},
     {"IFile", 4, f_get_size},
     {"IDirectory", 0, d_read},

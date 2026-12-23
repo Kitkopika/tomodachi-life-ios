@@ -1,0 +1,6 @@
+{
+  "name": "60 FPS (experimental)",
+  "titleId": "010051F0207B2000",
+  "version": "1.0.0",
+  "settings": { "fps": 60 }
+}

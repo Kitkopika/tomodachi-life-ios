@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "ipc.h"
+#include "../game_profile.h"
 
 extern const ServiceDef svc_appletoe, svc_apm;
 
@@ -589,7 +590,7 @@ static void af_get_desired_language(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     OUT(rs, v);
 }
 static void af_get_display_version(SvcObj *o, IpcReq *rq, IpcResp *rs) {
-    char ver[0x10] = "1.0.0";
+    char ver[0x10] = NX_GAME_VERSION;
     ipc_push_raw(rs, ver, sizeof ver);
 }
 static void af_ensure_save_data(SvcObj *o, IpcReq *rq, IpcResp *rs) { OUT(rs, (uint64_t)0); }

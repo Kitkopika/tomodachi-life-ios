@@ -9,8 +9,10 @@ BUILD   = build
 # On-device shader translator (xlat/, shader_xlat.m): Ryujinx's translator as a NativeAOT library + SPIRV-Cross.
 .DEFAULT_GOAL := $(BUILD)/nxrt
 XLAT    = xlat/build/osx-arm64
+$(BUILD)/nxrt $(BUILD)/nxrt-embed: $(wildcard src/*.h)
 XLATLIB = $(XLAT)/libnxxlat.a $(XLAT)/nxxlat-boot.o -lc++ -licucore
-$(XLAT)/libnxxlat.a:
+.PHONY: check-xlat
+$(XLAT)/libnxxlat.a: check-xlat
 	$(MAKE) -C xlat RID=osx-arm64
 
 $(BUILD)/nxrt: $(SRCS) $(XLAT)/libnxxlat.a include/nxrt.h include/ipc.h include/audio_out.h include/gfx.h include/nvn_formats.h src/gfx_internal.h src/mac/ui_mac.h

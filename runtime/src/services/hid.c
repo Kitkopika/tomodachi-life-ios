@@ -7,6 +7,17 @@
 
 #include <pthread.h>
 #include "ipc.h"
+#include "../pad.h"
+
+// The iOS event queue publishes both sticks and all buttons as one sample.
+static pthread_mutex_t pad_lock = PTHREAD_MUTEX_INITIALIZER;
+static NxPadQueue pad_queue;
+void nx_hid_pad(const NxPad *pad) {
+    pthread_mutex_lock(&pad_lock);
+    if (pad) nx_pad_update(&pad_queue, *pad);
+    else pad_queue = (NxPadQueue){0};  // disconnect or suspend: discard pending taps too
+    pthread_mutex_unlock(&pad_lock);
+}
 
 extern const ServiceDef svc_hid;
 
@@ -58,16 +69,15 @@ static int handheld(void) {
 }
 #define NPAD_HANDHELD_BLOCK (NPAD_BASE + 8 * NPAD_SIZE)
 
-static void write_fullkey_lifo(uint64_t buttons) {
+static void write_fullkey_lifo(uint64_t buttons, NxPad pad) {
     KShmem *shm = nx_hid_shared_memory();
     uint64_t base = handheld() ? NPAD_HANDHELD_BLOCK + LIFO_FULLKEY + LIFO_SIZE : NPAD_BASE + LIFO_FULLKEY;
     if (!g_sampling) g_sampling = 16;                      // entries 0..16 start as idle samples 0..16
     g_sampling++;
     uint32_t tail = g_sampling % 17;
+    memcpy(g_hist_stick[tail], pad.left, sizeof pad.left);
+    memcpy(g_hist_rstick[tail], pad.right, sizeof pad.right);
     g_hist_buttons[tail] = buttons;
-    if (g_ui_stick_on) memcpy(g_hist_stick[tail], (const void *)g_ui_stick, 8);
-    else memcpy(g_hist_stick[tail], g_stick, 8);
-    memcpy(g_hist_rstick[tail], (const void *)g_rstick, 8);
     for (uint32_t i = 0; i < 17; i++) {
         uint8_t e[0x30] = {0};
         // The SDK reads entries as a seqlock: an odd storage sampling number means
@@ -127,7 +137,10 @@ void nx_hid_frame(int frame) {
         snprintf(buf, sizeof buf, "%s", e ? e : "");
         for (char *t = strtok(buf, ","); t && nseq < 4; t = strtok(NULL, ",")) seq[nseq++] = button_bit(t);
     }
-    uint64_t b = g_buttons | __atomic_exchange_n(&g_latched, 0, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&pad_lock);
+    NxPad pad = nx_pad_sample(&pad_queue);
+    pthread_mutex_unlock(&pad_lock);
+    uint64_t b = pad.buttons | g_buttons | __atomic_exchange_n(&g_latched, 0, __ATOMIC_RELAXED);
     if (__atomic_load_n(&g_hold_n, __ATOMIC_ACQUIRE) > 0) b |= g_hold, g_hold_n--;
     b |= g_ui_buttons;
     int slot = (frame % 120) / 30;
@@ -213,12 +226,18 @@ void nx_hid_frame(int frame) {
             if (have_next && next[0] <= frame) memcpy(cur, next, sizeof cur), have_next = 0;
             else break;
         }
+        pad = (NxPad){0};  // replay owns the pad
         b = (uint64_t)cur[1];
         g_stick[0] = (int32_t)cur[2], g_stick[1] = (int32_t)cur[3];
         nx_hid_set_touch((int)cur[4], (int)cur[5], (int)cur[6]);
     }
+    NxPad sample = {0};
+    int32_t left[2] = {g_ui_stick[0], g_ui_stick[1]}, right[2] = {g_rstick[0], g_rstick[1]};
+    int gesture = g_ui_stick_on;
+    b |= nx_pad_merge(sample.left, gesture ? left : g_stick, pad.left, gesture, 16);
+    b |= nx_pad_merge(sample.right, right, pad.right, right[0] || right[1], 20);
     if (rec) {
-        long now[7] = {frame, (long)b, g_stick[0], g_stick[1], g_touch_down || g_touch_tap, g_touch_x, g_touch_y};
+        long now[7] = {frame, (long)b, sample.left[0], sample.left[1], g_touch_down || g_touch_tap, g_touch_x, g_touch_y};
         if (memcmp(now + 1, pl + 1, 6 * sizeof(long))) {
             fprintf(rec, "%ld %llx %ld %ld %ld %ld %ld\n", now[0], (unsigned long long)now[1], now[2], now[3], now[4], now[5], now[6]);
             fflush(rec);
@@ -231,7 +250,7 @@ void nx_hid_frame(int frame) {
     if (inlog && (b & 0xFFFF) != lastb) nx_log("hid: frame %d buttons %#llx", frame, (unsigned long long)(b & 0xFFFF));
     lastb = b & 0xFFFF;
     if (g_hid_shm) {
-        write_fullkey_lifo(b);
+        write_fullkey_lifo(b, sample);
         write_touch_lifo();
         static int gest = -1;
         if (gest < 0) gest = getenv("NXRT_NOGESTURE") == NULL;
@@ -393,7 +412,7 @@ static void connect_handheld(void) {
     nx_shmem_write(shm, NPAD_HANDHELD_BLOCK + 0x14, color, sizeof color);   // joy colors (left / right)
     uint32_t device = 4 | 8;                               // DeviceType HandheldLeft | HandheldRight
     nx_shmem_write(shm, NPAD_HANDHELD_BLOCK + NPAD_DEVICE_TYPE, &device, 4);
-    write_fullkey_lifo(0);
+    write_fullkey_lifo(0, (NxPad){0});
     nx_log("hid: Handheld = console with Joy-Cons attached (NXRT_HANDHELD)");
 }
 
@@ -408,7 +427,7 @@ static void connect_pro_controller(void) {
     nx_shmem_write(shm, NPAD_BASE + 0x8, color, sizeof color);
     uint32_t device = 1;                                   // DeviceType FullKey
     nx_shmem_write(shm, NPAD_BASE + NPAD_DEVICE_TYPE, &device, 4);
-    write_fullkey_lifo(0);
+    write_fullkey_lifo(0, (NxPad){0});
     nx_log("hid: Player 1 = connected Pro Controller (idle)");
 }
 
