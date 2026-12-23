@@ -113,7 +113,7 @@ Open [Build iOS IPA](../../actions/workflows/build-ipa.yml), select **Run workfl
 - **tomodachi.nxport** goes in the Packager folder with your own dump and keys. Follow the installation steps above to create your playable IPA locally.
 - **Tomodachi-base.ipa** contains the ad-hoc signed iOS runtime with empty game slots. It cannot run the game on its own.
 
-The workflow uses an Apple Silicon macOS runner. It omits the optional launcher music and requires no signing secrets, game dump or keys.
+The workflow targets arm64 iOS from macOS. Manual runs can select a different Mac runner if the default queue is busy. It omits the optional launcher music and requires no signing secrets, game dump or keys.
 
 ## Building from source
 

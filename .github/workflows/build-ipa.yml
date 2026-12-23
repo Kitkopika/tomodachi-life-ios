@@ -2,6 +2,15 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS build host (the IPA always targets arm64)
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15
   push:
     branches: [main]
     paths:
@@ -21,7 +30,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -42,9 +51,10 @@ jobs:
 
       - name: Check Apple toolchain
         run: |
-          test "$(uname -m)" = arm64
+          uname -m
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
           dotnet --version
 
       - name: Build base app and Packager bundle
