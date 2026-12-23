@@ -27,6 +27,10 @@ VERSION  = $(shell plutil -extract CFBundleShortVersionString raw Info.plist)
 
 all: $(APP)
 
+.PHONY: check-sources
+check-sources:
+	$(CC) $(CFLAGS) -fobjc-arc -fsyntax-only $(filter %.c %.m,$(SRCS))
+
 sim:
 	DEVELOPER_DIR=$(SIMDEV) $(MAKE) BUILD=build-sim TRIPLE=arm64-apple-ios16.4-simulator \
 	  SDK=$$(DEVELOPER_DIR=$(SIMDEV) xcrun --sdk iphonesimulator --show-sdk-path) CC="xcrun clang" build-sim/Payload/nxrt.app

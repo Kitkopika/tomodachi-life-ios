@@ -57,7 +57,12 @@ jobs:
           dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
           dotnet --version
 
+      - name: Check iOS sources
+        run: make -C ios check-sources SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+
       - name: Build base app and Packager bundle
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nx-nuget
         run: make -C ios -j3 pack SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 
       - name: Verify app and create base IPA

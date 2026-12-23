@@ -7,9 +7,11 @@ RID     ?= osx-arm64
 SDK     ?= $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo $(HOME)/sdks/iPhoneOS16.5.sdk)
 MINIOS  ?= 16.4
 BUILD    = build/$(RID)
-NUGET   ?= $(HOME)/.nuget/packages
-AOTVER   = $(shell $(DOTNET) --list-runtimes | awk '/Microsoft.NETCore.App/ {v=$$2} END {print v}')
-AOTPACK  = $(NUGET)/microsoft.netcore.app.runtime.nativeaot.$(RID)/$(AOTVER)/runtimes/$(RID)/native
+NUGET   ?= $(if $(NUGET_PACKAGES),$(NUGET_PACKAGES),$(HOME)/.nuget/packages)
+# Resolve the net10.0 runtime pack after publish, independent of newer host runtimes.
+AOTROOT  = $(NUGET)/microsoft.netcore.app.runtime.nativeaot.$(RID)
+AOTVER  ?= $(shell python3 -c 'import pathlib,sys; print(max((p.name for p in pathlib.Path(sys.argv[1]).glob("10.0.*") if p.name.split(".")[-1].isdigit()), key=lambda v: int(v.split(".")[-1]), default="missing"))' "$(AOTROOT)")
+AOTPACK  = $(AOTROOT)/$(AOTVER)/runtimes/$(RID)/native
 # NativeAOT runtime pieces the library needs (Workstation GC, no event pipe, invariant globalization)
 AOTLIBS  = libRuntime.WorkstationGC.a libeventpipe-disabled.a libstandalonegc-disabled.a \
            libaotminipal.a libstdc++compat.a libSystem.Native.a libSystem.Globalization.Native.a
