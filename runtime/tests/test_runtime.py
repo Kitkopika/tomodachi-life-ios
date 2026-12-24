@@ -11,6 +11,52 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class ButtonGlyphs(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc") or shutil.which("cl"), "requires a C compiler")
+    def test_shared_outline(self):
+        # Compile the production parser independently of the Apple IPC service.
+        source = (ROOT / "runtime/src/services/pl.c").read_text(encoding="utf8")
+        helpers = source[source.index("static uint32_t be32"):source.index("int nx_hide_button_glyphs")]
+        parser = source[source.index("int nx_blank_button_glyphs"):source.index("// Only supply")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "glyph.c"
+            path.write_text("#include <stdint.h>\n#include <string.h>\n#include <assert.h>\n" +
+                            helpers + parser + r"""
+static void put(unsigned char *p, unsigned v) { p[0] = v >> 8; p[1] = v; }
+int main(void) {
+    unsigned char f[256] = {0};
+    put(f + 4, 4);
+    unsigned offsets[] = {76, 140, 196, 208}, lengths[] = {64, 54, 8, 36};
+    for (int i = 0; i < 4; i++) {
+        unsigned char *r = f + 12 + 16*i;
+        memcpy(r, "cmapheadlocaglyf" + 4*i, 4);
+        put(r + 10, offsets[i]); put(r + 14, lengths[i]);
+    }
+    unsigned char *m = f + 76, *s = m + 12;
+    put(m+2, 1); put(m+4, 3); put(m+6, 1); put(m+10, 12);
+    put(s, 4); put(s+2, 40); put(s+6, 6);
+    // 'e' and E0A0 share glyph 1. E0A1 has its own glyph 2.
+    put(s+14, 'e'); put(s+16, 0xe0a1); put(s+18, 0xffff);
+    put(s+22, 'e'); put(s+24, 0xe0a0); put(s+26, 0xffff);
+    put(s+28, 1u-'e'); put(s+30, 1u-0xe0a0); put(s+32, 1);
+    for (int i = 0; i < 4; i++) put(f+196+2*i, 6*i);
+    memset(f+208, 7, 36);
+    assert(nx_blank_button_glyphs(f, sizeof f) == 1);
+    for (int i = 0; i < 12; i++) assert(f[220+i] == 7 && f[232+i] == 0);
+    put(s+36, 0xfffe);
+    assert(nx_blank_button_glyphs(f, sizeof f) == 0);
+    put(m+10, 63);
+    assert(nx_blank_button_glyphs(f, sizeof f) == 0);
+    return 0;
+}
+""")
+            exe = Path(tmp) / "glyph.exe"
+            args = (["cc", path, "-o", exe] if shutil.which("cc") else
+                    ["cl", "/nologo", "/std:c11", path, "/Fe:" + str(exe)])
+            subprocess.run(args, cwd=tmp, check=True)
+            subprocess.run([exe], cwd=tmp, check=True)
+
+
 class Profiles(unittest.TestCase):
     def test_pack_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

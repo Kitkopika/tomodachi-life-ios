@@ -51,40 +51,56 @@ int nx_blank_button_glyphs(uint8_t *f, size_t n) {
     unsigned nt = be16(f + 4);
     const uint8_t *cmap = NULL, *head = NULL, *loca = NULL;
     uint8_t *glyf = NULL;
-    size_t glyf_len = 0, loca_len = 0;
+    size_t glyf_len = 0, loca_len = 0, cmap_len = 0;
+    if (nt > (n - 12) / 16) return 0;
     for (unsigned i = 0; i < nt && 12 + 16 * i + 16 <= n; i++) {
         const uint8_t *r = f + 12 + 16 * i;
         uint32_t off = be32(r + 8), len = be32(r + 12);
         if (off > n || len > n - off) continue;
-        if (!memcmp(r, "cmap", 4)) cmap = f + off;
-        else if (!memcmp(r, "head", 4)) head = f + off;
+        if (!memcmp(r, "cmap", 4)) cmap = f + off, cmap_len = len;
+        else if (!memcmp(r, "head", 4) && len >= 52) head = f + off;
         else if (!memcmp(r, "loca", 4)) loca = f + off, loca_len = len;
         else if (!memcmp(r, "glyf", 4)) glyf = f + off, glyf_len = len;
     }
-    if (!cmap || !head || !loca || !glyf) return 0;
+    if (!cmap || !head || !loca || !glyf || cmap_len < 4 ||
+        be16(cmap + 2) > (cmap_len - 4) / 8 || be16(head + 50) > 1) return 0;
     const uint8_t *sub = NULL;   // format 4, Windows Unicode BMP (3, 1)
     for (unsigned i = 0, k = be16(cmap + 2); i < k; i++) {
         const uint8_t *e = cmap + 4 + 8 * i;
-        if (be16(e) == 3 && be16(e + 2) == 1 && be16(cmap + be32(e + 4)) == 4) sub = cmap + be32(e + 4);
+        if (be16(e) != 3 || be16(e + 2) != 1) continue;
+        size_t off = be32(e + 4);
+        if (off > cmap_len || cmap_len - off < 16) return 0;
+        if (be16(cmap + off) == 4 && be16(cmap + off + 2) <= cmap_len - off) sub = cmap + off;
     }
     if (!sub) return 0;
     unsigned seg2 = be16(sub + 6), longloca = be16(head + 50) != 0, done = 0;
+    unsigned length = be16(sub + 2);
+    if (!seg2 || (seg2 & 1) || 16 + 4 * seg2 > length) return 0;
     const uint8_t *ends = sub + 14, *starts = ends + seg2 + 2, *deltas = starts + seg2, *ranges = deltas + seg2;
+    // A private-use code point can alias an ordinary letter in a mixed face.
+    // Collect printable ASCII glyph IDs before changing any outlines.
+    enum { ASCII_COUNT = 0x7e - 0x21 + 1 };
+    uint16_t ascii[ASCII_COUNT] = {0};
     static const uint16_t cps[] = {0xE0A0, 0xE0A1, 0xE0A2, 0xE0A3, 0xE0E0, 0xE0E1, 0xE0E2, 0xE0E3};
-    for (unsigned c = 0; c < sizeof cps / sizeof *cps; c++) {
-        unsigned cp = cps[c], g = 0;
+    for (unsigned c = 0; c < ASCII_COUNT + sizeof cps / sizeof *cps; c++) {
+        unsigned cp = c < ASCII_COUNT ? 0x21 + c : cps[c - ASCII_COUNT], g = 0;
         for (unsigned i = 0; i < seg2 / 2; i++) {
             if (cp > be16(ends + 2 * i) || cp < be16(starts + 2 * i)) continue;
             unsigned ro = be16(ranges + 2 * i);
             if (!ro) g = (cp + be16(deltas + 2 * i)) & 0xffff;
             else {
-                const uint8_t *gp = ranges + 2 * i + ro + 2 * (cp - be16(starts + 2 * i));
-                g = be16(gp);
+                size_t pos = (size_t)(ranges - sub) + 2 * i + ro + 2 * (cp - be16(starts + 2 * i));
+                if ((ro & 1) || pos < 16 + 4 * seg2 || pos + 2 > length) return (int)done;
+                g = be16(sub + pos);
                 if (g) g = (g + be16(deltas + 2 * i)) & 0xffff;
             }
             break;
         }
+        if (c < ASCII_COUNT) { ascii[c] = (uint16_t)g; continue; }
         if (!g || (longloca ? 4 * g + 8 : 2 * g + 4) > loca_len) continue;
+        int shared = 0;
+        for (unsigned j = 0; j < ASCII_COUNT; j++) if (ascii[j] == g) shared = 1;
+        if (shared) continue;
         uint32_t a = longloca ? be32(loca + 4 * g) : 2u * be16(loca + 2 * g), b = longloca ? be32(loca + 4 * g + 4) : 2u * be16(loca + 2 * g + 2);
         if (b > glyf_len || a > b || b - a < 12) continue;
         memset(glyf + a, 0, 12);   // numberOfContours 0, empty bounds, no instructions

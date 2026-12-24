@@ -345,7 +345,20 @@ static NSString *register_font(NSString *path) {
     CTFontDescriptorRef fd = CTFontManagerCreateFontDescriptorFromData((__bridge CFDataRef)d);
     if (!fd) return nil;
     CTFontRef f = CTFontCreateWithFontDescriptor(fd, 12, NULL);
+    if (!f) { CFRelease(fd); return nil; }
     NSString *name = CFBridgingRelease(CTFontCopyPostScriptName(f));
+    // Check the exact cached face without Core Text substituting another font.
+    char missing[95] = {0};
+    int count = 0;
+    for (UniChar ch = 33; ch <= 126; ch++) {
+        CGGlyph glyph = 0;
+        CGRect bounds = CGRectZero;
+        if (CTFontGetGlyphsForCharacters(f, &ch, &glyph, 1) && glyph)
+            CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &glyph, &bounds, 1);
+        if (CGRectIsEmpty(bounds)) missing[count++] = (char)ch;
+    }
+    nx_log("font-check: %s printable ASCII with ink %d/94, missing: %s",
+           name.UTF8String ?: "unknown", 94 - count, count ? missing : "none");
     CGFontRef cg = CTFontCopyGraphicsFont(f, NULL);
     CTFontManagerRegisterGraphicsFont(cg, NULL);   // fails harmlessly when already registered
     CGFontRelease(cg), CFRelease(f), CFRelease(fd);

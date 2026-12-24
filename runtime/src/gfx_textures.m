@@ -543,7 +543,8 @@ typedef struct {
     int bg_changed;      // set by hash_thread: the storage no longer matches `hash`
     uint32_t bg_next, bg_interval;   // hash_thread pass of the next check; passes between checks
     int bg_volatile;     // the CPU rewrote it before (glyph cache): checked at least every HASH_VOLATILE_INTERVAL passes
-    int sync_hash;       // linear CPU storage that could not be fully protected
+    int sync_hash;       // verify CPU storage on first use each frame
+    size_t glyph_stride; // nonzero for the UI atlas, excluding padding from comparisons
     int wp;              // write-tracked storage (wp_*): slot + 1, 0 none
     uint64_t edge_hash;  // partial pages outside the write-protected range
     int last_used;       // last frame it was looked up (texture budget, gfx_texture_trim)
@@ -694,6 +695,16 @@ static uint64_t content_hash(uintptr_t lo, uintptr_t hi) {
     return a ^ b * 31 ^ c * 131 ^ d * 1313;
 }
 
+// Hash the same pixels in the live pool and in the tightly packed Metal staging buffer.
+static uint64_t glyph_hash(uintptr_t lo, size_t stride) {
+    uint64_t h = 0;
+    for (size_t y = 0; y < 4096; y++) {
+        uintptr_t p = lo + y * stride;
+        h = (h ^ content_hash(p, p + 4096)) * 0x100000001b3ull;
+    }
+    return h;
+}
+
 // Upload what the pool holds (block-linear) into t, all levels and layers (3D too), except depth/stencil
 // and multisample. Sets m->lo/hi and m->state.
 static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m);
@@ -815,14 +826,15 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         m->bg_volatile = 1;   // linear textures are the ones the CPU writes (glyph cache): short hash interval
         m->wp = wp_arm(m);    // arm before reading storage
         if (m->wp) m->edge_hash = wp_edge_hash(m);
-        // Diagnostic: force a fresh comparison each frame on the glyph atlas only.
-        int atlas = d->w == 4096 && height == 4096 && row == 4096;
-        m->sync_hash = m->cpu_pool && ((!m->wp && wp_on()) || (atlas && getenv("NXRT_CHECK_GLYPHS")));
+        // Plain stores can escape page tracking. Verify the atlas even without CPU pool flags.
+        int atlas = d->w == 4096 && height == 4096 && hb == 4096 && row == 4096;
+        m->glyph_stride = atlas ? r->x.stride : 0;
+        m->sync_hash = atlas || (m->cpu_pool && !m->wp && wp_on());
         if (atlas && m->sync_hash && !m->wp) {
             static int warned;
             if (!warned++) nx_log("gfx: glyph page tracking unavailable, checking atlas once per frame");
         }
-        if (m->cpu_pool) {
+        if (m->cpu_pool && !atlas) {
             extern volatile int g_gfx_frame;
             m->hash = content_hash(m->lo, m->hi), m->frame_hashed = g_gfx_frame;
         }
@@ -832,6 +844,13 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         id<MTLBuffer> lin = [g_dev newBufferWithLength:row * hb options:MTLResourceStorageModeShared];
         if (!lin) { upload_failed(m); return; }
         for (uint32_t y = 0; y < hb; y++) memcpy((uint8_t *)lin.contents + y * row, d->pool_data + (uint64_t)y * r->x.stride, row);
+        if (atlas) {
+            // A concurrent glyph write can change the pool during memcpy. Remember exactly
+            // what Metal received so a partial copy gets repaired on the next frame.
+            extern volatile int g_gfx_frame;
+            m->hash = glyph_hash((uintptr_t)lin.contents, row);
+            m->frame_hashed = g_gfx_frame;
+        }
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         if (bc_decoded(d->format)) {
             id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
@@ -846,6 +865,28 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         [blit copyFromBuffer:lin sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * hb
                   sourceSize:MTLSizeMake(d->w, height, 1) toTexture:t destinationSlice:0 destinationLevel:0
            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        // Optional round trip on the same encoder. Reuse staging after the upload
+        // and capture only values, never the guest pointer or cache entry.
+        if (atlas && t.pixelFormat == MTLPixelFormatR8Unorm && getenv("NXRT_GLYPH_READBACK") &&
+            atoi(getenv("NXRT_GLYPH_READBACK"))) {
+            int frame = m->frame_hashed;
+            uint64_t expected = m->hash;
+            [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(4096, 4096, 1) toBuffer:lin destinationOffset:0
+           destinationBytesPerRow:row destinationBytesPerImage:row * hb];
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                if (completed.status != MTLCommandBufferStatusCompleted) {
+                    nx_log("glyph-check: frame %d Metal error: %s", frame, completed.error.localizedDescription.UTF8String ?: "unknown");
+                    return;
+                }
+                const uint8_t *pixels = lin.contents;
+                uint64_t actual = glyph_hash((uintptr_t)pixels, 4096);
+                unsigned ink = 0;
+                for (size_t i = 0; i < 4096u * 4096; i++) ink += pixels[i] != 0;
+                nx_log("glyph-check: frame %d staging vs Metal %s, %u nonzero pixels", frame,
+                       expected == actual ? "match" : "MISMATCH", ink);
+            }];
+        }
         [blit endEncoding];
         [cmd commit];
         return;
@@ -977,13 +1018,18 @@ static int storage_changed(TexMeta *m) {
     // before the GPU wrote the texture (a one-time bake, e.g. Mii face textures), and re-uploading the pool
     // then wiped the bake for good.
     if (m->bg_changed) changed = m->state != TEX_GPU, m->bg_changed = 0;
+    if (m->wp && m->state != TEX_GPU && (g_wp[m->wp - 1].dirty ||
+        __atomic_load_n(&g_wp[m->wp - 1].version, __ATOMIC_ACQUIRE) != m->wp_version)) changed = 1;
     if (!changed && (m->sync_hash || m->wp) && (m->state == TEX_UPLOADED || m->state == TEX_EMPTY)
         && m->frame_hashed != g_gfx_frame) {
         m->frame_hashed = g_gfx_frame;
-        changed = m->sync_hash ? content_hash(m->lo, m->hi) != m->hash : wp_edge_hash(m) != m->edge_hash;
+        if (m->glyph_stride) {
+            changed = glyph_hash(m->lo, m->glyph_stride) != m->hash;
+            static unsigned repairs;
+            if (changed && repairs++ < 8)
+                nx_log("gfx: refreshing changed glyph atlas at frame %d without a page fault", g_gfx_frame);
+        } else changed = m->sync_hash ? content_hash(m->lo, m->hi) != m->hash : wp_edge_hash(m) != m->edge_hash;
     }
-    if (m->wp && m->state != TEX_GPU && (g_wp[m->wp - 1].dirty ||
-        __atomic_load_n(&g_wp[m->wp - 1].version, __ATOMIC_ACQUIRE) != m->wp_version)) changed = 1;
     if (m->state == TEX_UPLOADED && m->seq != g_dirty_seq) {
         uint64_t from = g_dirty_seq - m->seq > DIRTY_RING ? g_dirty_seq - DIRTY_RING : m->seq;
         for (uint64_t q = from; q < g_dirty_seq && !changed; q++)
@@ -1093,7 +1139,7 @@ static void *hash_thread(void *arg) {
             for (id k in g_mtltex) {
                 NSArray *v = [g_mtltex objectForKey:k];
                 const TexMeta *m = ((NSMutableData *)v[0]).bytes;
-                if (!m->cpu_pool || m->bg_changed || (m->state != TEX_UPLOADED && m->state != TEX_EMPTY) || m->hi <= m->lo) continue;
+                if (!m->cpu_pool || m->glyph_stride || m->bg_changed || (m->state != TEX_UPLOADED && m->state != TEX_EMPTY) || m->hi <= m->lo) continue;
                 if ((int32_t)(pass - m->bg_next) < 0) continue;
                 if (n == cap) {
                     size_t next = cap ? cap * 2 : 1024;
