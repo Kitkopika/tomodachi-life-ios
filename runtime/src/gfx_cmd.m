@@ -292,6 +292,15 @@ static void tmc_sweep(void) {   // encode thread, once per submit
         if (g_tmc[i].t && !atomic_load_explicit(&g_tmc[i].gen, memory_order_acquire))
             g_tmc[i].t = nil, g_tmc[i].tex = NULL, atomic_store_explicit(&g_tmc[i].base, 0, memory_order_release);
 }
+// Command streams cannot continue with a truncated payload. Report exhaustion
+// at the allocation site instead of overwriting a live pointer with NULL.
+static void *cmd_resize(void *old, size_t count, size_t stride) {
+    if (!stride || !count || count > SIZE_MAX / stride) nx_fatal("gfx: invalid command allocation size");
+    void *next = realloc(old, count * stride);
+    if (!next) nx_fatal("gfx: cannot allocate %zu command bytes", count * stride);
+    return next;
+}
+
 static void texpool_register(void *pool, int32_t id, const void *tex, const NxTexView *view) {
     if (texgen_all()) g_tex_gen++;
     else bindcache_forget(tex, 0);
@@ -300,7 +309,7 @@ static void texpool_register(void *pool, int32_t id, const void *tex, const NxTe
     pthread_mutex_lock(&g_pool_lock);
     if (id >= g_ntex) {
         int n = id + 1024;
-        g_texslots = realloc(g_texslots, n * sizeof *g_texslots);
+        g_texslots = cmd_resize(g_texslots, n, sizeof *g_texslots);
         memset(g_texslots + g_ntex, 0, (n - g_ntex) * sizeof *g_texslots);
         g_ntex = n;
     }
@@ -324,7 +333,7 @@ static void smppool_register(void *pool, int32_t id, const NxSamplerState *s) {
     pthread_mutex_lock(&g_pool_lock);
     if (id >= g_nsmp) {
         int n = id + 256;
-        g_smpslots = realloc(g_smpslots, n * sizeof *g_smpslots);
+        g_smpslots = cmd_resize(g_smpslots, n, sizeof *g_smpslots);
         memset(g_smpslots + g_nsmp, 0, (n - g_nsmp) * sizeof *g_smpslots);
         g_nsmp = n;
     }
@@ -383,9 +392,14 @@ static Rec *rec_get(const void *cb) {
     if (tl_cb == cb && tl_rec) return tl_rec;
     pthread_mutex_lock(&g_rec_lock);
     unsigned i = (unsigned)((uintptr_t)cb >> 4) & (REC_SLOTS - 1);
-    while (g_recs[i] && g_recs[i]->cb != cb) i = (i + 1) & (REC_SLOTS - 1);
+    unsigned start = i;
+    while (g_recs[i] && g_recs[i]->cb != cb) {
+        i = (i + 1) & (REC_SLOTS - 1);
+        if (i == start) nx_fatal("gfx: recording table full");
+    }
     if (!g_recs[i]) {
         g_recs[i] = calloc(1, sizeof(Rec));
+        if (!g_recs[i]) nx_fatal("gfx: cannot allocate recording");
         g_recs[i]->cb = cb;
     }
     Rec *r = g_recs[i];
@@ -416,7 +430,7 @@ static void emit(const void *cb, int type, const void *payload, size_t size) {
     size_t need = sizeof(OpHdr) + ((size + 7) & ~7ul);
     if (r->len + need > r->cap) {
         r->cap = (r->len + need) * 2 + 4096;
-        r->p = realloc(r->p, r->cap);
+        r->p = cmd_resize(r->p, r->cap, 1);
     }
     OpHdr h = {.type = type, .size = (uint32_t)((size + 7) & ~7ul)};
     memcpy(r->p + r->len, &h, sizeof h);
@@ -437,24 +451,40 @@ static pthread_mutex_t g_handle_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { size_t len; uint32_t end_lr; int refs, dead; uint8_t bytes[]; } Blob;   // end_lr: guest site of EndRecording;
                                                                                     // refs/dead: NXRT_LISTGC=2 (see listgc below)
 typedef struct { uint64_t handle; uint32_t end_lr, call_lr; } OpMark;
-typedef struct { uint64_t *keys; Blob **vals; size_t cap, count; } HTab;
-static HTab g_hcur, g_hold;
+// Split large generations so a resize never needs to copy the entire generation.
+// Use high hash bits for the shard, separate from the slot bits below.
+typedef struct { uint64_t *keys; Blob **vals; size_t cap, count, retry_at; } HandleShard;
 
-static size_t ht_slot(const HTab *t, uint64_t k) { return (size_t)((k * 0x9E3779B97F4A7C15ull) >> 20) & (t->cap - 1); }
-static Blob *ht_get(const HTab *t, uint64_t k) {
+static size_t ht_slot(const HandleShard *t, uint64_t k) { return (size_t)((k * 0x9E3779B97F4A7C15ull) >> 20) & (t->cap - 1); }
+static Blob *shard_get(const HandleShard *t, uint64_t k) {
     if (!t->cap) return NULL;
     for (size_t i = ht_slot(t, k);; i = (i + 1) & (t->cap - 1)) {
         if (!t->keys[i]) return NULL;
         if (t->keys[i] == k) return t->vals[i];
     }
 }
-static void ht_put(HTab *t, uint64_t k, Blob *v) {
-    if ((t->count + 1) * 2 > t->cap) {   // grow, keeping load <= 1/2
-        HTab n = {calloc(t->cap ? t->cap * 2 : 1024, 8), calloc(t->cap ? t->cap * 2 : 1024, 8), t->cap ? t->cap * 2 : 1024, 0};
-        for (size_t i = 0; i < t->cap; i++)
-            if (t->keys[i]) ht_put(&n, t->keys[i], t->vals[i]);
-        free(t->keys), free(t->vals);
-        *t = n;
+static void shard_put(HandleShard *t, uint64_t k, Blob *v) {
+    if (t->count >= t->cap / 2 && t->count >= t->retry_at) {
+        size_t cap = t->cap ? t->cap * 2 : 128;
+        HandleShard n = {0};
+        n.cap = cap;
+        n.keys = calloc(cap, sizeof *n.keys);
+        n.vals = calloc(cap, sizeof *n.vals);
+        if (n.keys && n.vals) {
+            for (size_t i = 0; i < t->cap; i++)
+                if (t->keys[i]) shard_put(&n, t->keys[i], t->vals[i]);
+            free(t->keys);
+            free(t->vals);
+            *t = n;
+        } else {
+            free(n.keys);
+            free(n.vals);
+            // Keep the original table intact and always leave an empty probe terminator.
+            if (t->count + 1 >= t->cap)
+                nx_fatal("gfx: cannot allocate handle shard (%zu slots)", cap);
+            nx_log("gfx: delaying handle shard growth to %zu slots", cap);
+            t->retry_at = t->count + (t->cap - t->count) / 4;
+        }
     }
     size_t i = ht_slot(t, k);
     while (t->keys[i] && t->keys[i] != k) i = (i + 1) & (t->cap - 1);
@@ -462,7 +492,7 @@ static void ht_put(HTab *t, uint64_t k, Blob *v) {
     t->keys[i] = k;
     t->vals[i] = v;
 }
-static void ht_del(HTab *t, uint64_t k) {   // linear probing: backward-shift deletion
+static void shard_del(HandleShard *t, uint64_t k) {   // linear probing: backward-shift deletion
     if (!t->cap) return;
     size_t i = ht_slot(t, k);
     while (t->keys[i] != k) {
@@ -482,6 +512,39 @@ static void ht_del(HTab *t, uint64_t k) {   // linear probing: backward-shift de
         t->keys[i] = t->keys[j], t->vals[i] = t->vals[j];
         i = j;
     }
+}
+
+enum { HANDLE_SHARD_BITS = 6, HANDLE_SHARDS = 1 << HANDLE_SHARD_BITS };
+typedef struct { HandleShard shards[HANDLE_SHARDS]; size_t count; } HTab;
+static HTab g_hcur, g_hold;
+static size_t ht_shard(uint64_t k) {
+    return (k * 0x9E3779B97F4A7C15ull) >> (64 - HANDLE_SHARD_BITS);
+}
+static Blob *ht_get(const HTab *t, uint64_t k) {
+    return shard_get(&t->shards[ht_shard(k)], k);
+}
+static void ht_put(HTab *t, uint64_t k, Blob *v) {
+    HandleShard *s = &t->shards[ht_shard(k)];
+    size_t before = s->count;
+    shard_put(s, k, v);
+    t->count += s->count - before;
+}
+static void ht_del(HTab *t, uint64_t k) {
+    HandleShard *s = &t->shards[ht_shard(k)];
+    size_t before = s->count;
+    shard_del(s, k);
+    t->count -= before - s->count;
+}
+static void ht_clear(HTab *t, int free_blobs) {
+    for (size_t j = 0; j < HANDLE_SHARDS; j++) {
+        HandleShard *s = &t->shards[j];
+        if (free_blobs)
+            for (size_t i = 0; i < s->cap; i++)
+                if (s->keys[i]) free(s->vals[i]);
+        free(s->keys);
+        free(s->vals);
+    }
+    memset(t, 0, sizeof *t);
 }
 
 // Generations: cur (recorded or used since the last rotation), hold (the previous one), scan (the
@@ -554,7 +617,13 @@ static void scan_collect_referenced(const uint8_t *base, size_t size, KeyList *f
                 if (!any) continue;
                 for (size_t i = i8; i < i8 + 8; i++) {
                     if ((w[i] >> 48) != 0x7E57 || !ht_get(&g_hscan, w[i])) continue;
-                    if (found->n == found->cap) found->cap = found->cap * 2 + 4096, found->k = realloc(found->k, found->cap * 8);
+                    if (found->n == found->cap) {
+                        size_t cap = found->cap * 2 + 4096;
+                        uint64_t *keys = realloc(found->k, cap * sizeof *keys);
+                        if (!keys) nx_fatal("gfx: cannot allocate scan list (%zu handles)", cap);
+                        found->k = keys;
+                        found->cap = cap;
+                    }
                     found->k[found->n++] = w[i];
                 }
             }
@@ -581,27 +650,27 @@ static void *handle_scan_thread(void *arg) {
     pthread_mutex_lock(&g_handle_lock);
     // Free what the previous scan dropped and nobody used since, then sort this generation: used
     // meanwhile (already in cur/hold), referenced (back to cur) or dropped (to the grave).
-    for (size_t i = 0; i < g_hgrave.cap; i++)
-        if (g_hgrave.keys[i]) free(g_hgrave.vals[i]);
-    free(g_hgrave.keys), free(g_hgrave.vals);
-    memset(&g_hgrave, 0, sizeof g_hgrave);
+    ht_clear(&g_hgrave, 1);
     size_t kept = 0, dropped = 0, used = 0;
     for (size_t i = 0; i < found.n; i++) {
         Blob *b = ht_get(&g_hscan, found.k[i]);
         if (b && !ht_get(&g_hcur, found.k[i]) && !ht_get(&g_hold, found.k[i])) ht_put(&g_hcur, found.k[i], b), kept++;
     }
-    for (size_t i = 0; i < g_hscan.cap; i++) {
-        uint64_t k = g_hscan.keys[i];
-        if (!k || ht_get(&g_hcur, k) || ht_get(&g_hold, k)) {
-            if (k) used++;
-            continue;
+    for (size_t j = 0; j < HANDLE_SHARDS; j++) {
+        HandleShard *s = &g_hscan.shards[j];
+        for (size_t i = 0; i < s->cap; i++) {
+            uint64_t k = s->keys[i];
+            if (!k) continue;
+            if (ht_get(&g_hcur, k) || ht_get(&g_hold, k)) {
+                used++;
+                continue;
+            }
+            ht_put(&g_hgrave, k, s->vals[i]);
+            dropped++;
         }
-        ht_put(&g_hgrave, k, g_hscan.vals[i]);
-        dropped++;
     }
     used -= kept;
-    free(g_hscan.keys), free(g_hscan.vals);
-    memset(&g_hscan, 0, sizeof g_hscan);
+    ht_clear(&g_hscan, 0);
     g_scanning = 0;
     uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     g_swaps++, g_swap_ns += ns;
@@ -619,10 +688,19 @@ static int handle_swap_generations(void) {   // g_handle_lock held; 0 if a scan 
     g_hscan = g_hold;
     g_hold = g_hcur;
     memset(&g_hcur, 0, sizeof g_hcur);
-    if (!g_hscan.count) return 1;
+    if (!g_hscan.count) { ht_clear(&g_hscan, 0); return 1; }
     g_scanning = 1;
     pthread_t t;
-    pthread_create(&t, NULL, handle_scan_thread, NULL);
+    int err = pthread_create(&t, NULL, handle_scan_thread, NULL);
+    if (err) {
+        // Undo the rotation while the lock still excludes all readers.
+        g_hcur = g_hold;
+        g_hold = g_hscan;
+        memset(&g_hscan, 0, sizeof g_hscan);
+        g_scanning = 0;
+        nx_log("gfx: handle collector could not start (%d), retrying next generation", err);
+        return 1;  // reset the byte counter to avoid retrying on every recording
+    }
     pthread_detach(t);
     return 1;
 }
@@ -660,6 +738,7 @@ static void lt_put(LTab *t, uint64_t k, uint64_t a, uint64_t b) {
     if ((t->count + 1) * 2 > t->cap) {
         size_t nc = t->cap ? t->cap * 2 : 4096;
         LTab n = {calloc(nc, 8), calloc(nc, 8), calloc(nc, 8), nc, 0};
+        if (!n.keys || !n.a || !n.b) nx_fatal("gfx: cannot allocate list index (%zu slots)", nc);
         for (size_t i = 0; i < t->cap; i++)
             if (t->keys[i]) lt_put(&n, t->keys[i], t->a[i], t->b[i]);
         free(t->keys), free(t->a), free(t->b);
@@ -698,6 +777,7 @@ static LPage *lpage_get(uint64_t page, int create) {
     if (create && (g_lpages.count + 1) * 2 > g_lpages.cap) {
         size_t nc = g_lpages.cap ? g_lpages.cap * 2 : 4096;
         LPage *ne = calloc(nc, sizeof *ne);
+        if (!ne) nx_fatal("gfx: cannot allocate list pages (%zu slots)", nc);
         for (size_t i = 0; i < g_lpages.cap; i++) {
             if (!g_lpages.e[i].page) continue;
             size_t j = (size_t)((g_lpages.e[i].page * 0x9E3779B97F4A7C15ull) >> 20) & (nc - 1);
@@ -765,7 +845,7 @@ static void listgc_register(uint64_t h, uint64_t lo, uint64_t hi) {   // g_handl
     if (listgc_mode() == 1) lt_put(&g_lstart, h, lo, 0), lt_put(&g_laddr, lo, h, 0);
     for (uint64_t p = lo >> 12; p <= (hi - 1) >> 12; p++) {
         LPage *e = lpage_get(p + 1, 1);   // +1: page 0 marks an empty entry
-        if (e->n == e->cap) e->cap = e->cap * 2 + 4, e->h = realloc(e->h, e->cap * 8);
+        if (e->n == e->cap) e->cap = e->cap * 2 + 4, e->h = cmd_resize(e->h, e->cap, sizeof *e->h);
         e->h[e->n++] = h;
     }
 }
@@ -877,7 +957,7 @@ static void listgc_retire(uint64_t h) {   // g_handle_lock held: h's command mem
         return;
     }
     if (!g_retire_ring) g_retire_ring = calloc(RETIRE_RING, sizeof *g_retire_ring);
-    if (g_retire_tail - g_retire_head == RETIRE_RING) return;   // ring full: leave it to the scan
+    if (!g_retire_ring || g_retire_tail - g_retire_head == RETIRE_RING) return;   // ring full: leave it to the scan
     extern volatile int g_gfx_frame;
     ht_del(t, h);
     if (t == &g_hcur) g_handles_bytes -= MIN(g_handles_bytes, b->len + 64);
@@ -1354,7 +1434,7 @@ static void cb_call_entry(void *cb, int32_t n, const uint64_t *handles) {
                 emit(cb, OP_MARK, &mk, sizeof mk);
             }
             Rec *r = rec_get(cb);
-            if (r->len + d->len > r->cap) r->cap = (r->len + d->len) * 2, r->p = realloc(r->p, r->cap);
+            if (r->len + d->len > r->cap) r->cap = (r->len + d->len) * 2, r->p = cmd_resize(r->p, r->cap, 1);
             memcpy(r->p + r->len, d->bytes, d->len);
             r->len += d->len;
             blob_release(d);
@@ -1605,7 +1685,7 @@ static void cb_draw_arrays(void *cb, int32_t mode, int32_t first, int32_t count)
 static void cb_update_ubo(void *cb, uint64_t addr, int64_t size, int64_t offset, int64_t data_size, const void *data) {
     if (data_size <= 0 || data_size > 0x10000 || !data) return;
     size_t n = sizeof(OpUpdateUbo) + data_size;
-    OpUpdateUbo *o = malloc(n);
+    OpUpdateUbo *o = cmd_resize(NULL, n, 1);
     o->addr = addr; o->offset = offset; o->size = data_size; o->buf_size = size;
     memcpy(o->data, data, data_size);
     emit(cb, OP_UPDATE_UBO, o, n);
@@ -3178,7 +3258,7 @@ static void texsnap_end(void) {
         }
         const char *dir = getenv("NXRT_TEXSNAP_DIR");   // raw RGBA level 0 after each pass (alpha shown as white background mix)
         if (dir) {
-            uint8_t *o = malloc(w * h * 4);
+            uint8_t *o = cmd_resize(NULL, w * h, 4);
             for (NSUInteger i = 0; i < w * h; i++) {   // composite over white so transparent areas are visible
                 unsigned a = p[4 * i + 3];
                 for (int k = 0; k < 3; k++) o[4 * i + k] = (uint8_t)((p[4 * i + k] * a + 255 * (255 - a)) / 255);
@@ -6037,7 +6117,7 @@ static void rtdump_maybe(void) {
         [e endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
-        uint8_t *px = malloc(w * h * 4);
+        uint8_t *px = cmd_resize(NULL, w * h, 4);
         [dst getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
         char path[1024];
         snprintf(path, sizeof path, "%s/before_%s.png", g_rtdump_dir, g_snap_names[k].UTF8String);
@@ -6075,7 +6155,7 @@ static void rtdump_maybe(void) {
             // NXRT_RTDUMP_MIPS=1: every mip level of RGBA8 textures, alpha composited over white
             for (NSUInteger lv = 0; lv < t.mipmapLevelCount; lv++) {
                 NSUInteger w = MAX(1, t.width >> lv), h = MAX(1, t.height >> lv);
-                uint8_t *px = malloc(w * h * 4);
+                uint8_t *px = cmd_resize(NULL, w * h, 4);
                 id<MTLBuffer> rb = [g_dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
                 id<MTLCommandBuffer> c2 = [g_queue commandBuffer];
                 id<MTLBlitCommandEncoder> b2 = [c2 blitCommandEncoder];
@@ -6146,7 +6226,7 @@ static void rtdump_maybe(void) {
         [e endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
-        uint8_t *px = malloc(w * h * 4);
+        uint8_t *px = cmd_resize(NULL, w * h, 4);
         [dst getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
         uint64_t sum = 0;
         for (NSUInteger i = 0; i < w * h * 4; i += 4) sum += px[i] + px[i + 1] + px[i + 2];

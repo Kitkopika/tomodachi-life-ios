@@ -402,6 +402,7 @@ static NSString *register_font(NSString *path) {
     _circle = png_image([dir stringByAppendingPathComponent:@"circle.png"], 3);
     _eb = register_font([dir stringByAppendingPathComponent:@"SeuratEB.otf"]);
     _b = register_font([dir stringByAppendingPathComponent:@"SeuratB.otf"]);
+    if (_b) setenv("NXRT_UI_FONT_PATH", [dir stringByAppendingPathComponent:@"SeuratB.otf"].fileSystemRepresentation, 1);
     _ready = _logo && _pattern && _cloud && _pill && _circle && _eb && _b;
     nx_log("launcher: game UI assets %s (fonts %s, %s)", _ready ? "ready" : "INCOMPLETE", _eb.UTF8String ?: "-", _b.UTF8String ?: "-");
     return _ready;

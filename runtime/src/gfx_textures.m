@@ -533,6 +533,8 @@ typedef struct {
     uint64_t seq;        // dirty ranges already checked (g_dirty_seq)
     uintptr_t lo, hi;    // pool storage the upload reads
     int state;           // TEX_*
+    int retry_upload, failed_frame;   // failed staging is distinct from all-zero storage
+    unsigned wp_version;             // shared slots may be rearmed by another texture
     int frame_checked;   // TEX_EMPTY: last frame the storage was re-checked
     int levels, layers;
     int cpu_pool;        // storage the CPU can write (pool CPU_UNCACHED / CPU_CACHED): content-hashed
@@ -543,6 +545,7 @@ typedef struct {
     int bg_volatile;     // the CPU rewrote it before (glyph cache): checked at least every HASH_VOLATILE_INTERVAL passes
     int sync_hash;       // linear CPU storage that could not be fully protected
     int wp;              // write-tracked storage (wp_*): slot + 1, 0 none
+    uint64_t edge_hash;  // partial pages outside the write-protected range
     int last_used;       // last frame it was looked up (texture budget, gfx_texture_trim)
     int created;         // frame the Metal texture was made
     uint64_t bytes;      // Metal allocation
@@ -696,6 +699,7 @@ static uint64_t content_hash(uintptr_t lo, uintptr_t hi) {
 static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m);
 static int wp_on(void);
 static int wp_arm(TexMeta *m);   // write tracking (below)
+static uint64_t wp_edge_hash(const TexMeta *m);
 // Time spent in uploads / texture lookups (slow-encode diagnostics, gfx_cmd.m)
 uint64_t g_tex_upload_ns, g_tex_upload_n, g_tex_upload_bytes, g_tex_lookup_ns;
 static void upload_pool(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
@@ -716,9 +720,19 @@ static void upload_pool(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
                r->d.w, r->d.h, r->d.d, r->d.format, m->levels, m->layers, m->state, (unsigned long)m->lo, (unsigned long)m->hi,
                (unsigned long)((m->hi - m->lo) >> 10), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e3);
 }
+static void upload_failed(TexMeta *m) {
+    extern volatile int g_gfx_frame;
+    m->state = TEX_EMPTY;
+    m->retry_upload = 1;
+    m->failed_frame = g_gfx_frame;
+    static unsigned warnings;
+    if (warnings++ < 8) nx_log("gfx: texture staging failed at frame %d, retrying next frame", g_gfx_frame);
+}
+
 static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
     const NxTexDesc *d = &r->d;
     const NvnFmt *f = nvn_fmt(d->format);
+    m->retry_upload = 0;
     m->state = TEX_NODATA;
     if (!d->pool_data || is_depth(t.pixelFormat) || d->samples > 1) return;
     int bw = f->bw, bh = f->bh, bpb = f->bpb, levels = m->levels, layers = m->layers;
@@ -756,6 +770,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         m->state = TEX_UPLOADED;
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) { upload_failed(m); return; }
         uint64_t off = 0;
         for (int l = 0, mgd = gd; l < levels; l++) {
             uint32_t mw = MAX(1u, (uint32_t)d->w >> l), mh = MAX(1u, (uint32_t)d->h >> l), md = MAX(1u, depth >> l);
@@ -763,6 +778,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
             if (l > 0) while (mgd > 1 && md <= (uint32_t)(mgd >> 1)) mgd >>= 1;
             int mgh = nvn_mip_gob_height(gh, hb);
             id<MTLBuffer> lin = [g_dev newBufferWithLength:(NSUInteger)wb * hb * md * bpb options:MTLResourceStorageModeShared];
+            if (!lin) { [blit endEncoding]; upload_failed(m); return; }
             deswizzle3d(d->pool_data + off, lin.contents, wb, hb, md, bpb, mgh, mgd);
             if (getenv("NXRT_TEX3DRAW") && l == 0) {   // raw storage of the level for offline layout checks
                 char fn[600];
@@ -798,6 +814,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         m->cpu_pool = (d->pool_flags & 6) != 0;
         m->bg_volatile = 1;   // linear textures are the ones the CPU writes (glyph cache): short hash interval
         m->wp = wp_arm(m);    // arm before reading storage
+        if (m->wp) m->edge_hash = wp_edge_hash(m);
         // Diagnostic: force a fresh comparison each frame on the glyph atlas only.
         int atlas = d->w == 4096 && height == 4096 && row == 4096;
         m->sync_hash = m->cpu_pool && ((!m->wp && wp_on()) || (atlas && getenv("NXRT_CHECK_GLYPHS")));
@@ -809,20 +826,23 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
             extern volatile int g_gfx_frame;
             m->hash = content_hash(m->lo, m->hi), m->frame_hashed = g_gfx_frame;
         }
-        if (!nonzero(d->pool_data, size)) { m->state = TEX_EMPTY; return; }
+        // A cleared glyph atlas must overwrite the previous letters on Metal too.
+        if (!atlas && !nonzero(d->pool_data, size)) { m->state = TEX_EMPTY; return; }
         m->state = TEX_UPLOADED;
         id<MTLBuffer> lin = [g_dev newBufferWithLength:row * hb options:MTLResourceStorageModeShared];
-        if (!lin) { m->state = TEX_EMPTY; return; }
+        if (!lin) { upload_failed(m); return; }
         for (uint32_t y = 0; y < hb; y++) memcpy((uint8_t *)lin.contents + y * row, d->pool_data + (uint64_t)y * r->x.stride, row);
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         if (bc_decoded(d->format)) {
             id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+            if (!ce) { upload_failed(m); return; }
             gfx_bc_decode(ce, lin, 0, row, mtl_raw(d->format), t, 0, 0, 0, 0, d->w, height);
             [ce endEncoding];
             [cmd commit];
             return;
         }
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) { upload_failed(m); return; }
         [blit copyFromBuffer:lin sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * hb
                   sourceSize:MTLSizeMake(d->w, height, 1) toTexture:t destinationSlice:0 destinationLevel:0
            destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -854,6 +874,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
     int dec = bc_decoded(d->format);
     id<MTLBlitCommandEncoder> blit = dec ? nil : [cmd blitCommandEncoder];
     id<MTLComputeCommandEncoder> ce = dec ? [cmd computeCommandEncoder] : nil;
+    if (!ce && !blit) { upload_failed(m); return; }
     for (int layer = 0; layer < layers; layer++) {
         uint64_t off = layer * layer_size;
         for (int l = 0; l < levels; l++) {
@@ -861,6 +882,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
             uint32_t wb = (mw + bw - 1) / bw, hb = (mh + bh - 1) / bh;
             int mgh = nvn_mip_gob_height(gh, hb);
             id<MTLBuffer> lin = [g_dev newBufferWithLength:(NSUInteger)wb * hb * bpb options:MTLResourceStorageModeShared];
+            if (!lin) { [blit endEncoding]; [ce endEncoding]; upload_failed(m); return; }
             deswizzle(d->pool_data + off, lin.contents, wb, hb, bpb, mgh);
             if (dec) {
                 gfx_bc_decode(ce, lin, 0, (NSUInteger)wb * bpb, mtl_raw(d->format), t, layer, l, 0, 0, mw, mh);
@@ -885,8 +907,9 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
 // frame or more (the X menu opening: "esidents", "ouses", clock digits). Now the storage's whole pages are read-only
 // after each upload; the first write faults (crash.c -> gfx_wp_fault), which marks it dirty and opens the pages
 // again, and the next lookup re-uploads. NXRT_NOTEXWP=1: off (hash only, old).
-enum { WP_MAX = 16 };
-static struct { uintptr_t lo, hi; volatile int dirty, armed; } g_wp[WP_MAX];
+// Bound the signal handler scan. Additional regions use synchronous hashing.
+enum { WP_MAX = 256 };
+static struct { uintptr_t lo, hi; volatile int dirty, armed; unsigned version; } g_wp[WP_MAX];
 static volatile int g_nwp;
 static int wp_on(void) {
     static int on = -1;
@@ -898,6 +921,7 @@ int gfx_wp_fault(uintptr_t a) {
     int n = __atomic_load_n(&g_nwp, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
         if (a >= g_wp[i].lo && a < g_wp[i].hi && (g_wp[i].armed || g_wp[i].dirty)) {
+            __atomic_fetch_add(&g_wp[i].version, 1, __ATOMIC_RELEASE);
             g_wp[i].dirty = 1, g_wp[i].armed = 0;
             return mprotect((void *)g_wp[i].lo, g_wp[i].hi - g_wp[i].lo, PROT_READ | PROT_WRITE) == 0;
         }
@@ -916,6 +940,7 @@ static int wp_arm(TexMeta *m) {
         __atomic_store_n(&g_nwp, n + 1, __ATOMIC_RELEASE);
         nx_log("gfx: write-tracking texture storage %#lx-%#lx (%lu KB)", (unsigned long)lo, (unsigned long)hi, (unsigned long)((hi - lo) >> 10));
     }
+    m->wp_version = __atomic_load_n(&g_wp[i].version, __ATOMIC_ACQUIRE);
     g_wp[i].dirty = 0;
     if (!g_wp[i].armed) {
         g_wp[i].armed = 1;
@@ -927,10 +952,22 @@ static int wp_arm(TexMeta *m) {
     return i + 1;
 }
 
+// mprotect covers whole pages only. The atlas can start partway into a page.
+static uint64_t wp_edge_hash(const TexMeta *m) {
+    int i = m->wp - 1;
+    uint64_t h = 0;
+    for (uintptr_t p = m->lo; p < g_wp[i].lo; p++)
+        h = (h ^ *(const uint8_t *)p) * 0x100000001b3ull;
+    for (uintptr_t p = g_wp[i].hi; p < m->hi; p++)
+        h = (h ^ *(const uint8_t *)p) * 0x100000001b3ull;
+    return h;
+}
+
 // Has the CPU changed the texture's storage since its upload? Lock held.
 static int storage_changed(TexMeta *m) {
     extern volatile int g_gfx_frame;
     int changed = 0;
+    if (m->retry_upload && m->state != TEX_GPU) return m->failed_frame != g_gfx_frame;
     // Still-empty storage is re-checked whole, every 1 + size/256 KB frames (large empty textures stay cheap).
     if (m->state == TEX_EMPTY && g_gfx_frame - m->frame_checked >= 1 + (int)((m->hi - m->lo) >> 18)) {
         m->frame_checked = g_gfx_frame;
@@ -940,12 +977,13 @@ static int storage_changed(TexMeta *m) {
     // before the GPU wrote the texture (a one-time bake, e.g. Mii face textures), and re-uploading the pool
     // then wiped the bake for good.
     if (m->bg_changed) changed = m->state != TEX_GPU, m->bg_changed = 0;
-    if (!changed && m->sync_hash && (m->state == TEX_UPLOADED || m->state == TEX_EMPTY)
+    if (!changed && (m->sync_hash || m->wp) && (m->state == TEX_UPLOADED || m->state == TEX_EMPTY)
         && m->frame_hashed != g_gfx_frame) {
         m->frame_hashed = g_gfx_frame;
-        changed = content_hash(m->lo, m->hi) != m->hash;
+        changed = m->sync_hash ? content_hash(m->lo, m->hi) != m->hash : wp_edge_hash(m) != m->edge_hash;
     }
-    if (m->wp && g_wp[m->wp - 1].dirty && m->state != TEX_GPU) changed = 1;
+    if (m->wp && m->state != TEX_GPU && (g_wp[m->wp - 1].dirty ||
+        __atomic_load_n(&g_wp[m->wp - 1].version, __ATOMIC_ACQUIRE) != m->wp_version)) changed = 1;
     if (m->state == TEX_UPLOADED && m->seq != g_dirty_seq) {
         uint64_t from = g_dirty_seq - m->seq > DIRTY_RING ? g_dirty_seq - DIRTY_RING : m->seq;
         for (uint64_t q = from; q < g_dirty_seq && !changed; q++)
@@ -1057,25 +1095,39 @@ static void *hash_thread(void *arg) {
                 const TexMeta *m = ((NSMutableData *)v[0]).bytes;
                 if (!m->cpu_pool || m->bg_changed || (m->state != TEX_UPLOADED && m->state != TEX_EMPTY) || m->hi <= m->lo) continue;
                 if ((int32_t)(pass - m->bg_next) < 0) continue;
-                if (n == cap) cap = cap ? cap * 2 : 1024, jobs = realloc(jobs, cap * sizeof *jobs);
+                if (n == cap) {
+                    size_t next = cap ? cap * 2 : 1024;
+                    Job *grown = realloc(jobs, next * sizeof *jobs);
+                    if (!grown) break;
+                    jobs = grown;
+                    cap = next;
+                }
                 jobs[n++] = (Job){(__bridge const void *)k, m->serial, m->hash, m->lo, m->hi, 0};
             }
             pthread_mutex_unlock(&g_tlock);
             uint64_t bytes = 0;
             for (size_t i = 0; i < n; i++) {
-                bytes += jobs[i].hi - jobs[i].lo;
-                jobs[i].changed = content_hash(jobs[i].lo, jobs[i].hi) != jobs[i].hash;
-            }
-            pthread_mutex_lock(&g_tlock);
-            for (size_t i = 0; i < n; i++) {
+                // Finalization and re-registration use the same lock. Revalidate before
+                // reading the pointer and release between jobs so draws can proceed.
+                pthread_mutex_lock(&g_tlock);
                 NSArray *v = [g_mtltex objectForKey:KEY(jobs[i].tex)];
                 TexMeta *m = v ? ((NSMutableData *)v[0]).mutableBytes : NULL;
-                if (!m || m->serial != jobs[i].serial || m->hash != jobs[i].hash) continue;   // re-uploaded meanwhile
+                NSData *registered = [g_texreg objectForKey:KEY(jobs[i].tex)];
+                const TexRecord *current = registered.bytes;
+                if (!m || (current ? current->serial : 0) != jobs[i].serial ||
+                    m->serial != jobs[i].serial || m->hash != jobs[i].hash ||
+                    m->lo != jobs[i].lo || m->hi != jobs[i].hi ||
+                    (m->state != TEX_UPLOADED && m->state != TEX_EMPTY)) {
+                    pthread_mutex_unlock(&g_tlock);
+                    continue;
+                }
+                bytes += m->hi - m->lo;
+                jobs[i].changed = content_hash(m->lo, m->hi) != m->hash;
                 if (jobs[i].changed) m->bg_changed = 1, m->bg_interval = 1, m->bg_volatile = 1;
                 else m->bg_interval = m->bg_interval ? MIN(m->bg_interval * 2, m->bg_volatile ? HASH_VOLATILE_INTERVAL : HASH_MAX_INTERVAL) : 1;
                 m->bg_next = pass + m->bg_interval;
+                pthread_mutex_unlock(&g_tlock);
             }
-            pthread_mutex_unlock(&g_tlock);
             __atomic_fetch_add(&g_hashed_bytes_stat, bytes, __ATOMIC_RELAXED);
         }
         usleep(HASH_PASS_US);
@@ -1332,8 +1384,12 @@ static id<MTLTexture> texture_mtl(const void *tex) {
         static int hash_started;
         if (!__atomic_exchange_n(&hash_started, 1, __ATOMIC_ACQ_REL) && !getenv("NXRT_NOTEXHASH")) {
             pthread_t th;
-            pthread_create(&th, NULL, hash_thread, NULL);
-            pthread_detach(th);
+            int err = pthread_create(&th, NULL, hash_thread, NULL);
+            if (!err) pthread_detach(th);
+            else {
+                nx_log("gfx: texture hash worker startup failed (%d), will retry", err);
+                __atomic_store_n(&hash_started, 0, __ATOMIC_RELEASE);
+            }
         }
         pthread_mutex_lock(&g_tlock);
         if (!g_mtltex)
@@ -1451,6 +1507,12 @@ static id<MTLTexture> texture_mtl(const void *tex) {
         if (bc_decoded(d->format)) td.usage |= MTLTextureUsageShaderWrite;   // the decode kernel writes it
         id<MTLTexture> recycled = recycle_get(d, td);
         id<MTLTexture> t = recycled ? recycled : [g_dev newTextureWithDescriptor:td];
+        if (!t) {
+            // A transient Metal allocation failure must not become a permanent cache miss.
+            [g_mtltex removeObjectForKey:KEY(tex)];
+            pthread_mutex_unlock(&g_tlock);
+            return nil;
+        }
         meta.levels = levels, meta.layers = layers;
         extern volatile int g_gfx_frame;
         meta.last_used = meta.created = g_gfx_frame;

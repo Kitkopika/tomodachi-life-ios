@@ -55,7 +55,7 @@ int nx_blank_button_glyphs(uint8_t *f, size_t n) {
     for (unsigned i = 0; i < nt && 12 + 16 * i + 16 <= n; i++) {
         const uint8_t *r = f + 12 + 16 * i;
         uint32_t off = be32(r + 8), len = be32(r + 12);
-        if (off + len > n) continue;
+        if (off > n || len > n - off) continue;
         if (!memcmp(r, "cmap", 4)) cmap = f + off;
         else if (!memcmp(r, "head", 4)) head = f + off;
         else if (!memcmp(r, "loca", 4)) loca = f + off, loca_len = len;
@@ -84,13 +84,40 @@ int nx_blank_button_glyphs(uint8_t *f, size_t n) {
             }
             break;
         }
-        if (!g) continue;
+        if (!g || (longloca ? 4 * g + 8 : 2 * g + 4) > loca_len) continue;
         uint32_t a = longloca ? be32(loca + 4 * g) : 2u * be16(loca + 2 * g), b = longloca ? be32(loca + 4 * g + 4) : 2u * be16(loca + 2 * g + 2);
-        if ((longloca ? 4 * g + 8 : 2 * g + 4) > loca_len || b > glyf_len || b < a + 12) continue;
+        if (b > glyf_len || a > b || b - a < 12) continue;
         memset(glyf + a, 0, 12);   // numberOfContours 0, empty bounds, no instructions
         done++;
     }
     return (int)done;
+}
+
+// Only supply the standard face. The game's UI font cannot stand in for symbol or regional fonts.
+static void load_ui_fallback(size_t at) {
+    const char *path = getenv("NXRT_UI_FONT_PATH");
+    if (!path || g_size[0] || at + 8 >= FONT_SHM_SIZE) return;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    long len = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+    rewind(fp);
+    if (len < 12 || (size_t)len > FONT_SHM_SIZE - at - 8) {
+        fclose(fp);
+        return;
+    }
+    uint8_t *font = malloc((size_t)len);
+    if (font && fread(font, 1, len, fp) == (size_t)len &&
+        (!memcmp(font, "OTTO", 4) || be32(font) == 0x00010000u) &&
+        be16(font + 4) && 12 + 16 * be16(font + 4) <= len) {
+        uint32_t header[] = {swap32(EXPECTED_RESULT), swap32((uint32_t)len) ^ 0x06186249u};
+        nx_shmem_write(g_shm, at, header, sizeof header);
+        nx_shmem_write(g_shm, at + 8, font, len);
+        g_off[0] = (uint32_t)at + 8;
+        g_size[0] = (uint32_t)len;
+        nx_log("pl:u: using cached UI font for missing standard face (%ld bytes)", len);
+    }
+    free(font);
+    fclose(fp);
 }
 
 static void load_fonts(void) {
@@ -121,12 +148,12 @@ static void load_fonts(void) {
         if (!out) { free(f); continue; }
         for (uint32_t k = 0; k < n; k++) out[k] = in[k] ^ key;
         out[1] = in[1];
-        nx_shmem_write(g_shm, at, out, n * 4);
         {
             int nx_hide_button_glyphs(void);
             if (nx_hide_button_glyphs() && (i == 5 || i == 6))
                 nx_log("pl:u: %s: %d button glyphs blanked", g_fonts[i].file, nx_blank_button_glyphs((uint8_t *)(out + 2), swap32(in[1] ^ key)));
         }
+        nx_shmem_write(g_shm, at, out, n * 4);
         if (getenv("NXRT_FONTDUMP")) {   // the decrypted TTF, for font tools
             char path[1024];
             snprintf(path, sizeof path, "%s/%s.ttf", getenv("NXRT_FONTDUMP"), g_fonts[i].file);
@@ -140,6 +167,7 @@ static void load_fonts(void) {
         free(f);
     }
     nx_log("pl:u: %zu KiB of shared fonts loaded from the cartridge's system data", at / 1024);
+    load_ui_fallback(at);
 }
 
 static void request_load(SvcObj *o, IpcReq *rq, IpcResp *rs) { load_fonts(); }
