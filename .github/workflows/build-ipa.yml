@@ -1,4 +1,4 @@
-name: Build iOS IPA
+name: Build iOS port pack
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ on:
         type: choice
         default: macos-26-intel
         options:
+          - compare
           - macos-26-intel
           - macos-15-intel
           - macos-26
@@ -31,7 +32,13 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(inputs.runner == 'compare' && '["macos-26-intel","macos-26"]' || format('["{0}"]', inputs.runner || 'macos-26-intel')) }}
+    runs-on: ${{ matrix.host }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -45,6 +52,7 @@ jobs:
             /port/
             /third_party/
             /tools/nxrecomp/
+            /tools/saveimport/
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -58,32 +66,63 @@ jobs:
           dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
           dotnet --version
 
-      - name: Check iOS sources
-        run: make -C ios check-sources SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "TOOLCHAIN=$( (xcodebuild -version; xcrun --sdk iphoneos --show-sdk-build-version; dotnet --version) | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "NUGET_PACKAGES=$RUNNER_TEMP/nx-nuget" >> "$GITHUB_ENV"
 
-      - name: Build base app and Packager bundle
+      - name: Restore shader translator
+        id: xlat
+        uses: actions/cache@v4
+        with:
+          path: |
+            runtime/xlat/build/ios-arm64/libnxxlat.a
+            runtime/xlat/build/ios-arm64/nxxlat-boot.o
+          key: xlat-v1-${{ matrix.host }}-${{ env.TOOLCHAIN }}-${{ hashFiles('runtime/xlat/**', 'third_party/spirv-cross/**', 'third_party/ryujinx-shader/**', 'ios/Makefile') }}
+
+      - name: Cache NuGet packages
+        if: steps.xlat.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-v1-${{ matrix.host }}-${{ env.TOOLCHAIN }}-${{ hashFiles('runtime/xlat/*.csproj') }}
+
+      - name: Cache compiled runtime objects
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: cc-v1-${{ matrix.host }}-${{ env.TOOLCHAIN }}-${{ github.sha }}
+          restore-keys: |
+            cc-v1-${{ matrix.host }}-${{ env.TOOLCHAIN }}-
+
+      - name: Test runtime
+        run: python3 runtime/tests/test_runtime.py
+
+      - name: Build port pack
         env:
-          NUGET_PACKAGES: ${{ runner.temp }}/nx-nuget
-        run: make -C ios -j3 pack SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          XLAT_CACHED: ${{ steps.xlat.outputs.cache-hit }}
+        run: |
+          command -v ccache || brew install ccache
+          ccache --zero-stats
+          start=$SECONDS
+          make -C ios -j3 pack CCACHE=ccache SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Runner ${{ matrix.host }} ($(uname -m)), make pack $((SECONDS-start))s, translator cache ${XLAT_CACHED:-miss}" >> "$GITHUB_STEP_SUMMARY"
+          ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify app and create base IPA
+      - name: Verify signed app and port pack
         working-directory: ios/build
         run: |
           app=Payload/nxrt.app
           plutil -lint "$app/Info.plist"
           codesign --verify --strict --verbose "$app"
           xcrun lipo "$app/nxrt" -verify_arch arm64
-          zip -qry -X Tomodachi-base.ipa Payload
-          unzip -tq Tomodachi-base.ipa
           unzip -tq tomodachi.nxport
-          echo 'The base IPA has empty game slots. Use tomodachi.nxport with the Packager and your own dump for a playable IPA.' >> "$GITHUB_STEP_SUMMARY"
+          unzip -p tomodachi.nxport "$app/nxrt" | cmp - "$app/nxrt"
 
-      - name: Upload base IPA and port pack
+      - name: Upload port pack
         uses: actions/upload-artifact@v6
         with:
-          name: Tomodachi-iOS-${{ github.run_number }}
-          path: |
-            ios/build/Tomodachi-base.ipa
-            ios/build/tomodachi.nxport
+          name: Tomodachi-iOS-${{ github.run_number }}-${{ matrix.host }}
+          path: ios/build/tomodachi.nxport
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14

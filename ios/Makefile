@@ -38,16 +38,27 @@ sim:
 $(SDK):
 	@echo "iPhoneOS SDK missing: $(SDK) (https://github.com/theos/sdks/releases, iPhoneOS16.5.sdk.tar.xz into ~/sdks)"; exit 1
 
+# CI restores both link inputs under an exact source and toolchain key.
+ifneq ($(XLAT_CACHED),true)
 .PHONY: check-xlat
 $(XLAT)/libnxxlat.a: check-xlat
 	$(MAKE) -C ../runtime/xlat RID=$(XRID) SDK=$(SDK)
+endif
 
 $(BUILD)/image.s: $(EMBED_PY) $(LAYOUT)
 	@mkdir -p $(BUILD)
 	/usr/bin/python3 $(EMBED_PY) --empty $(LAYOUT) $@
 
-$(BUILD)/nxrt: $(SDK) $(SRCS) $(BUILD)/image.s $(XLAT)/libnxxlat.a $(wildcard ../runtime/include/*.h ../runtime/src/*.h ../runtime/src/ios/*.h)
-	$(CC) $(CFLAGS) -fobjc-arc -o $@ $(SRCS) $(BUILD)/image.s $(FRAMEWORKS) $(XLAT)/libnxxlat.a $(XLAT)/nxxlat-boot.o \
+# Compile each translation unit separately for parallel builds and ccache.
+OBJS = $(patsubst ../runtime/src/%,$(BUILD)/obj/%.o,$(SRCS))
+-include $(OBJS:.o=.d)
+
+$(BUILD)/obj/%.o: ../runtime/src/% Makefile
+	@mkdir -p $(@D)
+	$(CCACHE) $(CC) $(CFLAGS) $(if $(filter %.m,$<),-fobjc-arc) -MMD -MP -c $< -o $@
+
+$(BUILD)/nxrt: $(SDK) $(OBJS) $(BUILD)/image.s $(XLAT)/libnxxlat.a
+	$(CC) $(CFLAGS) -fobjc-arc -o $@ $(OBJS) $(BUILD)/image.s $(FRAMEWORKS) $(XLAT)/libnxxlat.a $(XLAT)/nxxlat-boot.o \
 	  -lc++ -licucore $$(/usr/bin/python3 $(EMBED_PY) --ldflags)
 
 # The app: binary, Info.plist, launcher music, ad-hoc signature with the entitlements (the installer re-signs it with

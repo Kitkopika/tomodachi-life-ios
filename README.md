@@ -108,10 +108,11 @@ Where the emulator keeps it: Ryujinx `bis/user/save/<id>/0`; yuzu `nand/user/sav
 
 ## Downloading a GitHub Actions build
 
-Open [Build iOS IPA](../../actions/workflows/build-ipa.yml), select **Run workflow** on `main`, then open the completed run. Pushes to `main` that change build inputs also trigger a build. Download **Tomodachi-iOS-<run number>** under **Artifacts** and unzip it within 14 days.
+Open [Build iOS port pack](../../actions/workflows/build-ipa.yml), select **Run workflow** on `main`, then open the completed run. Pushes to `main` that change build inputs also trigger a build. Download **Tomodachi-iOS-<run number>-<runner>** under **Artifacts** and unzip it within 14 days.
 
 - **tomodachi.nxport** goes in the Packager folder with your own dump and keys. Follow the installation steps above to create your playable IPA locally.
-- **Tomodachi-base.ipa** contains the ad-hoc signed iOS runtime with empty game slots. It cannot run the game on its own.
+
+The pack includes the signed base app. Select **compare** to time Intel and Apple Silicon builds of the same commit. Compare runs with similar cache hits in the job summaries.
 
 The workflow targets arm64 iOS from macOS. Manual runs can select a different Mac runner if the default queue is busy. It omits the optional launcher music and requires no signing secrets, game dump or keys.
 

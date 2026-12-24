@@ -4455,7 +4455,11 @@ static void eb_bytes(int fs, const void *p, size_t n, int i, const void *token) 
     if (fs) [E setFragmentBytes:p length:n atIndex:i];
     else [E setVertexBytes:p length:n atIndex:i];
 }
+static int g_glyph_draw;
 static void eb_texture(int fs, __unsafe_unretained id<MTLTexture> t, int i) {
+    // Check even when the encoder can reuse its previous binding.
+    if (fs && t.width == 4096 && t.height == 4096 && t.pixelFormat == MTLPixelFormatR8Unorm)
+        g_glyph_draw = 1;
     if (g_passlog_on && t) {
         id<MTLTexture> r = t;
         while (r.parentTexture) r = r.parentTexture;
@@ -4768,6 +4772,7 @@ static int reject(int why, const char *fmt, ...) {
 
 static uint64_t vs_hash_for_log;
 static void opring_dump(const char *why);
+static uint64_t g_vb_fetch[14];  // highest byte end across all attributes in each stream
 static uint64_t g_vb_need[14];   // per stream: bytes the draw fetches when that is past the bound NVN size, else 0
 static uint64_t g_vb_padded;     // draws/streams that needed a zero-padded copy (stats)
 // Min/max vertex index of a draw, primitive-restart indices (all ones) excluded. The restart value is
@@ -4795,6 +4800,7 @@ static void index_range(const uint8_t *ip, int type, int count, uint32_t *lo, ui
 #undef INDEX_RANGE
 static int validate_draw(__unsafe_unretained NxShader *vs, __unsafe_unretained NxShader *fs, const OpDrawElem *de, const OpDrawArrays *da, int instances) {
     g_checked++;
+    memset(g_vb_fetch, 0, sizeof g_vb_fetch);
     memset(g_vb_need, 0, sizeof g_vb_need);
     // Highest vertex index the draw fetches.
     int64_t vmin, vmax;
@@ -4859,6 +4865,7 @@ static int validate_draw(__unsafe_unretained NxShader *vs, __unsafe_unretained N
         if (addr % 4) return reject(R_VB_ALIGN, "stream %d addr %#llx", st, (unsigned long long)addr);
         int64_t last = !stride ? 0 : div ? base_inst + (instances - 1) / div : vmax;
         uint64_t need = (uint64_t)last * stride + a.offset + fsz;
+        g_vb_fetch[st] = MAX(g_vb_fetch[st], need);
         // Maxwell's vertex array limit (BindVertexBuffer's size): fetches past it read 0, so a draw that
         // inherits another mesh's smaller binding collapses on hardware. Metal has no limit and would read
         // the next stream's bytes (screen-filling triangles): the encoder binds a zero-padded copy.
@@ -5543,6 +5550,7 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
     }
     [E setScissorRect:(MTLScissorRect){(NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh}];
     ST_MARK(ST_STATE);
+    g_glyph_draw = 0;
     bind_stage(0, vs, pvs, nil);
     ST_MARK(ST_BIND_VS);
     if (fs) bind_stage(1, fs, pfs, nil);
@@ -5556,6 +5564,10 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
         NSUInteger off = 0;
         __unsafe_unretained id<MTLBuffer> b = buf_for(S.vb[s].addr, &off);   // see bind_stage
         if (b && g_vb_need[s]) b = arena_vertex_pad((const uint8_t *)b.contents + off, S.vb[s].size, g_vb_need[s], &off);
+        // Guest UI scratch buffers may be recycled before Metal executes. Preserve
+        // the validated prefix including baseVertex, without truncating large streams.
+        else if (b && g_glyph_draw && g_vb_fetch[s] && g_vb_fetch[s] <= ARENA_SLACK && g_vb_fetch[s] <= b.length - off)
+            b = arena_copy((const uint8_t *)b.contents + off, g_vb_fetch[s], &off);
         if (b) eb_buffer(0, b, off, 29 - s);
     }
     if (de) {
@@ -5569,6 +5581,10 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
             const uint8_t *ip = (const uint8_t *)ib.contents + off;
             for (int i = 0; i < de->count; i++) wide[i] = ip[i] == 0xFF ? 0xFFFF : ip[i];
             ib = arena_copy(wide, de->count * 2, &off);
+        } else if (g_glyph_draw) {
+            size_t bytes = (size_t)de->count * (de->type == 2 ? 4 : 2);
+            if (bytes <= ARENA_SLACK && bytes <= ib.length - off)
+                ib = arena_copy((const uint8_t *)ib.contents + off, bytes, &off);
         }
         [E drawIndexedPrimitives:prim indexCount:de->count
                        indexType:de->type == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -6377,6 +6393,7 @@ static void queue_submit_inner(void *queue, int32_t n, const uint64_t *handles) 
         listgc_expire();
         E_cmd = [g_queue commandBuffer];
         g_in_submit = 1;
+        gfx_texture_begin_submit();
         g_tex_gen++;
         if (tmc_on()) tmc_sweep();
         hist("texgen bumps: 0 register, 1 drop, 2 submit", 2);

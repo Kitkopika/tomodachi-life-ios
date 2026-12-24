@@ -544,6 +544,7 @@ typedef struct {
     uint32_t bg_next, bg_interval;   // hash_thread pass of the next check; passes between checks
     int bg_volatile;     // the CPU rewrote it before (glyph cache): checked at least every HASH_VOLATILE_INTERVAL passes
     int sync_hash;       // verify CPU storage on first use each frame
+    uint64_t glyph_submit;   // last submission that checked the staged glyphs
     size_t glyph_stride; // nonzero for the UI atlas, excluding padding from comparisons
     int wp;              // write-tracked storage (wp_*): slot + 1, 0 none
     uint64_t edge_hash;  // partial pages outside the write-protected range
@@ -695,6 +696,16 @@ static uint64_t content_hash(uintptr_t lo, uintptr_t hi) {
     return a ^ b * 31 ^ c * 131 ^ d * 1313;
 }
 
+// A frame can contain multiple submissions separated by unflushed CPU writes.
+static uint64_t g_glyph_submit;
+void gfx_texture_begin_submit(void) {
+    __atomic_fetch_add(&g_glyph_submit, 1, __ATOMIC_RELAXED);
+}
+
+static uint64_t glyph_submit(void) {
+    return __atomic_load_n(&g_glyph_submit, __ATOMIC_RELAXED);
+}
+
 // Hash the same pixels in the live pool and in the tightly packed Metal staging buffer.
 static uint64_t glyph_hash(uintptr_t lo, size_t stride) {
     uint64_t h = 0;
@@ -832,7 +843,7 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         m->sync_hash = atlas || (m->cpu_pool && !m->wp && wp_on());
         if (atlas && m->sync_hash && !m->wp) {
             static int warned;
-            if (!warned++) nx_log("gfx: glyph page tracking unavailable, checking atlas once per frame");
+            if (!warned++) nx_log("gfx: glyph page tracking unavailable, checking atlas per submission");
         }
         if (m->cpu_pool && !atlas) {
             extern volatile int g_gfx_frame;
@@ -846,8 +857,9 @@ static void upload_pool_body(id<MTLTexture> t, const TexRecord *r, TexMeta *m) {
         for (uint32_t y = 0; y < hb; y++) memcpy((uint8_t *)lin.contents + y * row, d->pool_data + (uint64_t)y * r->x.stride, row);
         if (atlas) {
             // A concurrent glyph write can change the pool during memcpy. Remember exactly
-            // what Metal received so a partial copy gets repaired on the next frame.
+            // what Metal received so a partial copy gets repaired on the next submission.
             extern volatile int g_gfx_frame;
+            m->glyph_submit = glyph_submit();
             m->hash = glyph_hash((uintptr_t)lin.contents, row);
             m->frame_hashed = g_gfx_frame;
         }
@@ -1021,9 +1033,10 @@ static int storage_changed(TexMeta *m) {
     if (m->wp && m->state != TEX_GPU && (g_wp[m->wp - 1].dirty ||
         __atomic_load_n(&g_wp[m->wp - 1].version, __ATOMIC_ACQUIRE) != m->wp_version)) changed = 1;
     if (!changed && (m->sync_hash || m->wp) && (m->state == TEX_UPLOADED || m->state == TEX_EMPTY)
-        && m->frame_hashed != g_gfx_frame) {
+        && (m->frame_hashed != g_gfx_frame || (m->glyph_stride && m->glyph_submit != glyph_submit()))) {
         m->frame_hashed = g_gfx_frame;
         if (m->glyph_stride) {
+            m->glyph_submit = glyph_submit();
             changed = glyph_hash(m->lo, m->glyph_stride) != m->hash;
             static unsigned repairs;
             if (changed && repairs++ < 8)

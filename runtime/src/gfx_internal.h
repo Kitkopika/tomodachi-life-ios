@@ -12,6 +12,7 @@ void gfx_texdump_at_frame(int frame);                                // gfx_text
 void gfx_texture_write_texels(const void *tex, const void *view, const int32_t *region, const void *data);
 uint16_t gfx_texture_swizzle(const void *tex);                       // NVN swizzle of a texture (0x5432 = identity)
 id<MTLTexture> gfx_texture_mtl(const void *tex);                     // Metal texture for an NVN texture
+void gfx_texture_begin_submit(void);   // recheck CPU-written glyphs per submission
 void gfx_texture_mark_gpu(const void *tex);                          // GPU-written: never re-upload from the pool
 // Render targets in CPU-readable pools (the game reads them back, e.g. picking): layout to write level 0 back.
 typedef struct { uint8_t *dst; uint64_t avail; int w, h, bpb, gh; int64_t stride; } NxReadback;

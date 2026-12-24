@@ -57,6 +57,63 @@ int main(void) {
             subprocess.run([exe], cwd=tmp, check=True)
 
 
+class GlyphAtlas(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cc") or shutil.which("cl"), "requires a C compiler")
+    def test_unflushed_write_between_submits(self):
+        src = (ROOT / "runtime/src/gfx_textures.m").read_text(encoding="utf8")
+        meta = src[src.rindex("typedef struct {", 0, src.index("} TexMeta;")):src.index("static uint64_t g_reuploads")]
+        hashes = src[src.index("static uint64_t content_hash(uintptr_t lo, uintptr_t hi) {"):src.index("// Upload what the pool holds")]
+        check = src[src.index("static int storage_changed(TexMeta *m) {"):src.index("// Diagnostics: cache state")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "atlas.c"
+            path.write_text(r"""
+#include <stdint.h>
+#include <assert.h>
+#include <stddef.h>
+#ifdef _MSC_VER
+#define __atomic_load_n(p, order) (*(p))
+#define __atomic_fetch_add(p, n, order) (*(p) += (n))
+#endif
+#define nx_log(...) ((void)0)
+#define nonzero(p, n) 0
+#define wp_edge_hash(m) 0
+static struct { int dirty; unsigned version; } g_wp[1];
+volatile int g_gfx_frame = 7;
+""" + meta + hashes + check + r"""
+int main(void) {
+    static uint64_t pool[4096][513];
+    TexMeta m = {0};
+    m.lo = (uintptr_t)pool;
+    m.glyph_stride = sizeof(pool[0]);
+    m.state = TEX_UPLOADED;
+    m.sync_hash = 1;
+    m.frame_hashed = g_gfx_frame;
+    m.hash = glyph_hash(m.lo, m.glyph_stride);
+    pool[2][512] = 1; // padding only
+    gfx_texture_begin_submit();
+    assert(!storage_changed(&m));
+    pool[4095][511] = 1;
+    gfx_texture_begin_submit();
+    assert(storage_changed(&m));
+    m.hash = glyph_hash(m.lo, m.glyph_stride);
+    gfx_texture_begin_submit();
+    assert(!storage_changed(&m));
+    pool[4095][511] = 0;
+    gfx_texture_begin_submit();
+    assert(storage_changed(&m));
+    m.state = TEX_GPU;
+    gfx_texture_begin_submit();
+    assert(!storage_changed(&m));
+    return 0;
+}
+""", encoding="utf8")
+            exe = Path(tmp) / "atlas.exe"
+            args = (["cc", path, "-o", exe] if shutil.which("cc") else
+                    ["cl", "/nologo", "/std:c11", "/utf-8", path, "/Fe:" + str(exe)])
+            subprocess.run(args, cwd=tmp, check=True)
+            subprocess.run([exe], cwd=tmp, check=True)
+
+
 class Profiles(unittest.TestCase):
     def test_pack_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
