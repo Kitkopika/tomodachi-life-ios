@@ -6,7 +6,7 @@ on:
       runner:
         description: macOS build host (the IPA always targets arm64)
         type: choice
-        default: macos-15-intel
+        default: macos-26-intel
         options:
           - macos-26-intel
           - macos-15-intel
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -72,7 +72,7 @@ jobs:
           app=Payload/nxrt.app
           plutil -lint "$app/Info.plist"
           codesign --verify --strict --verbose "$app"
-          xcrun lipo -verify_arch arm64 "$app/nxrt"
+          xcrun lipo "$app/nxrt" -verify_arch arm64
           zip -qry -X Tomodachi-base.ipa Payload
           unzip -tq Tomodachi-base.ipa
           unzip -tq tomodachi.nxport
