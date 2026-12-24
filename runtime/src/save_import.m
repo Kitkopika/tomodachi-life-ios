@@ -129,28 +129,33 @@ NSString *nx_save_import(NSString *source, NSString *slotDir, int *files) {
         return finish(message);
     };
     int n = 0;
-    __block NSError *walkError = nil;
-    NSDirectoryEnumerator *walk = [fm enumeratorAtURL:base includingPropertiesForKeys:nil
-        options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:^BOOL(NSURL *url, NSError *e) {
-            walkError = e;
-            return NO;
-        }];
-    if (!walk) return fail(@"Could not read the save folder.");
-    for (NSURL *url in walk) {
-        if (![url.path hasPrefix:[base.path stringByAppendingString:@"/"]]) return fail(@"Unexpected save path.");
-        NSString *rel = [url.path substringFromIndex:base.path.length + 1];
-        NSString *to = [neu stringByAppendingPathComponent:rel];
-        NSString *type = [fm attributesOfItemAtPath:url.path error:&err].fileType;
-        if ([type isEqual:NSFileTypeDirectory]) {
-            if (![fm createDirectoryAtPath:to withIntermediateDirectories:YES attributes:nil error:&err])
-                return fail(err.localizedDescription);
-        } else {
-            if (![type isEqual:NSFileTypeRegular]) return fail(@"The save contains an unreadable file or link.");
-            if (![fm copyItemAtPath:url.path toPath:to error:&err]) return fail(err.localizedDescription);
-            n++;
+    // Foundation may spell the same temp directory /var or /private/var.
+    // Build relative paths from individual entries instead of slicing absolute URLs.
+    NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:@""];
+    while (pending.count) {
+        NSString *rel = pending.lastObject;
+        [pending removeLastObject];
+        NSString *folder = rel.length ? [base.path stringByAppendingPathComponent:rel] : base.path;
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:folder error:&err];
+        if (!names) return fail(err.localizedDescription ?: @"Could not read the save folder.");
+        for (NSString *name in names) {
+            if ([name hasPrefix:@"."]) continue;
+            if (!name.length || [name containsString:@"/"]) return fail(@"Unexpected save path.");
+            NSString *child = rel.length ? [rel stringByAppendingPathComponent:name] : name;
+            NSString *from = [folder stringByAppendingPathComponent:name];
+            NSString *to = [neu stringByAppendingPathComponent:child];
+            NSString *type = [fm attributesOfItemAtPath:from error:&err].fileType;
+            if ([type isEqual:NSFileTypeDirectory]) {
+                if (![fm createDirectoryAtPath:to withIntermediateDirectories:NO attributes:nil error:&err])
+                    return fail(err.localizedDescription);
+                [pending addObject:child];
+            } else {
+                if (![type isEqual:NSFileTypeRegular]) return fail(@"The save contains an unreadable file or link.");
+                if (![fm copyItemAtPath:from toPath:to error:&err]) return fail(err.localizedDescription);
+                n++;
+            }
         }
     }
-    if (walkError) return fail(walkError.localizedDescription);
     for (NSString *name in @[@"Mii.sav", @"Player.sav", @"Map.sav"]) {
         NSDictionary *a = [fm attributesOfItemAtPath:[neu stringByAppendingPathComponent:name] error:nil];
         if (![a.fileType isEqual:NSFileTypeRegular] || !a.fileSize)

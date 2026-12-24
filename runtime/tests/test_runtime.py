@@ -156,9 +156,20 @@ class SaveImport(unittest.TestCase):
             source.mkdir()
             for name in ("Mii.sav", "Player.sav", "Map.sav"):
                 (source / name).write_bytes(b"original")
+            nested = Path("Ugc/Island 1/item.bin")
+            (source / nested).parent.mkdir(parents=True)
+            (source / nested).write_bytes(b"nested")
+            (source / ".DS_Store").write_bytes(b"ignored")
             subprocess.run([tool, source, slot], check=True)
             current = slot / "save/Mii.sav"
             self.assertEqual(current.read_bytes(), b"original")
+            self.assertEqual((slot / "save" / nested).read_bytes(), b"nested")
+            self.assertFalse((slot / "save/.DS_Store").exists())
+            link = source / "external"
+            link.symlink_to(current)
+            self.assertNotEqual(subprocess.run([tool, source, slot]).returncode, 0)
+            self.assertEqual(current.read_bytes(), b"original")
+            link.unlink()
             (source / "Map.sav").unlink()
             self.assertNotEqual(subprocess.run([tool, source, slot]).returncode, 0)
             self.assertEqual(current.read_bytes(), b"original")
