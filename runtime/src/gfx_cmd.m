@@ -2604,7 +2604,7 @@ static NxShader *shader_load(uint64_t hash, const char *kind) {
         NSString *root = shaders_root();
         NSString *mpath = [NSString stringWithFormat:@"%@/msl/%@.metal", root, name], *jpath = [NSString stringWithFormat:@"%@/spv/%@.json", root, name];
         int nx_xlat_wait(const char *name);
-        if (![NSFileManager.defaultManager fileExistsAtPath:mpath]) nx_xlat_wait(name.UTF8String);   // still being translated (shader_xlat.m)
+        nx_xlat_wait(name.UTF8String);   // wait for both shader files, including incomplete cache repairs
         msl = [NSString stringWithContentsOfFile:mpath encoding:NSUTF8StringEncoding error:nil];
         NSData *json = [NSData dataWithContentsOfFile:jpath];
         if (!msl || !json) {

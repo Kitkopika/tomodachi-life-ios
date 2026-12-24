@@ -24,6 +24,8 @@ static pthread_cond_t g_done = PTHREAD_COND_INITIALIZER;
 static NSMutableSet<NSString *> *g_seen;      // every stage noted (translated, cached or queued)
 static NSMutableSet<NSString *> *g_pending;   // queued or being translated
 static uint64_t g_ok, g_failed, g_ns;
+static NSMutableArray<void (^)(void)> *g_jobs;
+static pthread_cond_t g_work = PTHREAD_COND_INITIALIZER;
 
 static int xlat_on(void) {
     static int on = -1;
@@ -46,7 +48,10 @@ static void translate(NSString *name, NSData *code, NSData *c1, NSData *ctl) {
     const char *stage = "translate";
     NSString *spv_path = [tmp stringByAppendingPathComponent:[name stringByAppendingString:@".spv"]];
     NSString *msl_path = [tmp stringByAppendingPathComponent:[name stringByAppendingString:@".metal"]];
+    BOOL first = g_ok + g_failed == 0;  // one worker owns both counters
+    if (first) nx_log("xlat: entering NativeAOT for first shader %s", name.UTF8String);
     int ok = nxsh_translate(code.bytes, (int)code.length, c1.bytes, (int)c1.length, ctl.bytes, (int)ctl.length, &spv, &spv_len, &json, &err) == 0;
+    if (first) nx_log("xlat: first NativeAOT translation returned (ok=%d)", ok);
     if (ok) {
         stage = "spirv-cross";
         static pthread_mutex_t sc_lock = PTHREAD_MUTEX_INITIALIZER;   // SPIRV-Cross's CLI code runs one at a time
@@ -80,7 +85,53 @@ static void translate(NSString *name, NSData *code, NSData *c1, NSData *ctl) {
     pthread_mutex_unlock(&g_lock);
 }
 
-// A stage the game set (shaders.c): queued unless its translation is already in the cache.
+// Keep NativeAOT entry on one long-lived thread with a known stack size.
+// The old semaphore limited concurrent jobs, but dispatch could still attach
+// a different thread to the runtime for each uncached shader.
+static void *xlat_worker(void *unused) {
+    pthread_setname_np("nx.xlat");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    nx_log("xlat: dedicated worker started, stack %zu bytes", pthread_get_stacksize_np(pthread_self()));
+    for (;;) {
+        @autoreleasepool {
+            pthread_mutex_lock(&g_lock);
+            while (!g_jobs.count) pthread_cond_wait(&g_work, &g_lock);
+            void (^job)(void) = g_jobs.firstObject;
+            [g_jobs removeObjectAtIndex:0];
+            pthread_mutex_unlock(&g_lock);
+            job();
+        }
+    }
+}
+
+// Called under g_lock. Only publish the queue after a successful launch.
+static int start_worker(void) {
+    if (g_jobs) return 1;
+    pthread_attr_t attr;
+    int err = pthread_attr_init(&attr);
+    if (!err) {
+        pthread_t thread;
+        err = pthread_attr_setstacksize(&attr, 8 << 20);
+        if (!err) err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!err) err = pthread_create(&thread, &attr, xlat_worker, NULL);
+        pthread_attr_destroy(&attr);
+    }
+    if (err) {
+        nx_log("xlat: worker startup failed (%d)", err);
+        return 0;
+    }
+    g_jobs = [NSMutableArray array];
+    return 1;
+}
+
+static BOOL cached_stage(NSString *name) {
+    struct stat st;
+    NSString *root = cache_root();
+    return !stat([NSString stringWithFormat:@"%@/msl/%@.metal", root, name].fileSystemRepresentation, &st) && st.st_size > 0 &&
+           !stat([NSString stringWithFormat:@"%@/spv/%@.json", root, name].fileSystemRepresentation, &st) && st.st_size > 0;
+}
+
+// Publish pending status before releasing the lock, including during the cache check.
 void nx_xlat_note(uint64_t hash, const char *kind, const uint8_t *code, size_t n, const uint8_t *c1, size_t c1n,
                   const uint8_t *ctl, size_t ctln) {
     if (!xlat_on()) return;
@@ -92,30 +143,30 @@ void nx_xlat_note(uint64_t hash, const char *kind, const uint8_t *code, size_t n
             [NSFileManager.defaultManager createDirectoryAtPath:[cache_root() stringByAppendingPathComponent:d]
                                     withIntermediateDirectories:YES attributes:nil error:nil];
     }
-    BOOL fresh = ![g_seen containsObject:name];
+    if ([g_seen containsObject:name]) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     [g_seen addObject:name];
-    pthread_mutex_unlock(&g_lock);
-    if (!fresh) return;
-    struct stat st;
-    if (!stat([NSString stringWithFormat:@"%@/msl/%@.metal", cache_root(), name].fileSystemRepresentation, &st)) return;
-    NSData *code_d = [NSData dataWithBytes:code length:n], *c1_d = c1 ? [NSData dataWithBytes:c1 length:c1n] : nil;
-    NSData *ctl_d = ctl ? [NSData dataWithBytes:ctl length:ctln] : nil;
-    pthread_mutex_lock(&g_lock);
     [g_pending addObject:name];
     pthread_mutex_unlock(&g_lock);
-    // Two at a time, below the game's threads.
-    static dispatch_queue_t q;
-    static dispatch_semaphore_t slots;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        q = dispatch_queue_create("nx.xlat", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0));
-        slots = dispatch_semaphore_create(2);
-    });
-    dispatch_async(q, ^{
-        dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
-        @autoreleasepool { translate(name, code_d, c1_d, ctl_d); }
-        dispatch_semaphore_signal(slots);
-    });
+    BOOL cached = cached_stage(name);
+    void (^job)(void) = nil;
+    if (!cached) {
+        NSData *code_d = [NSData dataWithBytes:code length:n], *c1_d = c1 ? [NSData dataWithBytes:c1 length:c1n] : nil;
+        NSData *ctl_d = ctl ? [NSData dataWithBytes:ctl length:ctln] : nil;
+        job = ^{ translate(name, code_d, c1_d, ctl_d); };
+    }
+    pthread_mutex_lock(&g_lock);
+    if (cached || !start_worker()) {
+        if (!cached) [g_seen removeObject:name];
+        [g_pending removeObject:name];
+        pthread_cond_broadcast(&g_done);
+    } else {
+        [g_jobs addObject:job];
+        pthread_cond_signal(&g_work);
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 // gfx_cmd.m: the stage <name> ("<hash>.<kind>") has no translation on disk. Waits while it is being translated;
