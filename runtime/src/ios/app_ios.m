@@ -505,13 +505,18 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *u = urls.firstObject;
-    if (u && [u startAccessingSecurityScopedResource]) {
+    NSString *want = _picking;
+    BOOL keys = [want isEqualToString:@"keys"];
+    BOOL accessible = u.isFileURL && ([u startAccessingSecurityScopedResource] ||
+                                      [NSFileManager.defaultManager isReadableFileAtPath:u.path]);
+    if (accessible && [u.pathExtension.lowercaseString isEqualToString:keys ? @"keys" : @"xci"]) {
         NSData *b = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
-        if (b) [NSUserDefaults.standardUserDefaults setObject:b forKey:_picking];
-        setenv([_picking isEqualToString:@"xci"] ? "NXRT_XCI" : "NXRT_KEYS", u.path.fileSystemRepresentation, 1);
-        nx_log("ios: picked %s: %s", _picking.UTF8String, u.path.UTF8String);
+        if (b && want) [NSUserDefaults.standardUserDefaults setObject:b forKey:want];
+        setenv(keys ? "NXRT_KEYS" : "NXRT_XCI", u.path.fileSystemRepresentation, 1);
+        nx_log("ios: picked %s: %s", want.UTF8String, u.path.UTF8String);
     }
-    [self next];
+    // Let the picker finish dismissing before next presents the other one.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self next]; });
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)picker {
     // stays on the message; tapping it opens the picker again

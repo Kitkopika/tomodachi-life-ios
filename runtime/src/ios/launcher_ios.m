@@ -28,7 +28,8 @@
 //   light       the launcher, Settings and alerts stay in light mode (the game's palette; dark mode broke Settings)
 //   ROM screen  #FFC100; centre card 460 pt wide, radius 30, #FFFFFF a0.92, 30 pt padding, shadow #000 a0.12 r20 y8;
 //               "Add your Tomodachi Life ROM" SF Rounded 26 heavy #002240, body 16 regular #002240 a0.7, button 280x52
-//               radius 26 #002240 "Choose .xci file" 18 semibold white, link 15 semibold #F2660D, error 14 #FF2E00
+//               radius 26 #002240 "Choose .xci file" 18 semibold white, links 15 semibold #F2660D (local .xci in the
+//               app folder, "Choose prod.keys…"), error 14 #FF2E00
 //   motion      selection 0.2 s ease-in-out; the launcher fades out in 0.3 s ease-in-out on Start
 //   settings    inset-grouped table on #FFF2CA, Seurat B 17 labels, #F2660D switches and segments
 #import <CoreText/CoreText.h>
@@ -934,9 +935,12 @@ void nx_rom_forget(void) {
     void (^_done)(NSString *);
     UIView *_card;
     UILabel *_title, *_body, *_error;
-    UIButton *_choose, *_local;
+    UIButton *_choose, *_local, *_keys;
     UIActivityIndicatorView *_spin;
-    NSString *_localXci;
+    NSString *_localXci, *_picking;     // "xci" or "keys" while the Files picker is open
+    NSString *_pendingXci, *_pendingKeys;
+    NSData *_pendingBookmark, *_pendingKeysBookmark;
+    BOOL _busy;
 }
 - (instancetype)initWithHost:(UIViewController *)host done:(void (^)(NSString *))done {
     self = [super initWithFrame:CGRectZero];
@@ -968,9 +972,14 @@ void nx_rom_forget(void) {
         if ([f.pathExtension.lowercaseString isEqualToString:@"xci"]) { _localXci = f; break; }
     if (_localXci) [_local setTitle:[NSString stringWithFormat:@"Use %@ from the app's folder", _localXci] forState:UIControlStateNormal];
     _local.hidden = !_localXci;
+    _keys = [UIButton buttonWithType:UIButtonTypeSystem];
+    _keys.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [_keys setTitleColor:orange() forState:UIControlStateNormal];
+    [_keys setTitle:@"Choose prod.keys…" forState:UIControlStateNormal];
+    [_keys addTarget:self action:@selector(pickKeys) forControlEvents:UIControlEventTouchUpInside];
     _spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     _spin.color = navy(1), _spin.hidesWhenStopped = YES;
-    for (UIView *v in @[_title, _body, _error, _choose, _local, _spin]) [_card addSubview:v];
+    for (UIView *v in @[_title, _body, _error, _choose, _local, _keys, _spin]) [_card addSubview:v];
     if (getenv("NXRT_LAUNCHER_ROMAUTO") && _localXci)   // test hook: use the app folder's .xci after 2 s
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self useLocal]; });
     return self;
@@ -985,6 +994,7 @@ void nx_rom_forget(void) {
     _choose.frame = CGRectMake((w - 280) / 2, y, 280, 52), y += 52;
     _spin.center = CGPointMake(w - 30 - 12, CGRectGetMidY(_choose.frame));
     if (!_local.hidden) _local.frame = CGRectMake(30, y + 10, inner, 30), y += 40;
+    _keys.frame = CGRectMake(30, y + (_local.hidden ? 10 : 0), inner, 30), y += _local.hidden ? 40 : 30;
     if (_error.text.length) {
         CGSize es = [_error sizeThatFits:CGSizeMake(inner, 200)];
         _error.frame = CGRectMake(30, y + 12, inner, es.height), y += es.height + 12;
@@ -993,8 +1003,17 @@ void nx_rom_forget(void) {
     _card.frame = CGRectMake((b.size.width - w) / 2, (b.size.height - y) / 2, w, y);
 }
 - (void)pick {
-    UTType *xci = [UTType typeWithFilenameExtension:@"xci"] ?: UTTypeData;
-    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[xci, UTTypeData] asCopy:NO];
+    if (_busy) return;
+    _picking = @"xci";
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:NO];
+    p.delegate = self;
+    p.allowsMultipleSelection = NO;
+    [_host presentViewController:p animated:YES completion:nil];
+}
+- (void)pickKeys {
+    if (_busy) return;
+    _picking = @"keys";
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:NO];
     p.delegate = self;
     p.allowsMultipleSelection = NO;
     [_host presentViewController:p animated:YES completion:nil];
@@ -1002,44 +1021,102 @@ void nx_rom_forget(void) {
 - (void)useLocal {
     [self check:[[NSFileManager.defaultManager currentDirectoryPath] stringByAppendingPathComponent:_localXci] bookmark:nil];
 }
+// Picked files outside the app need a security-scoped URL; files already in its container return NO from
+// startAccessingSecurityScopedResource and are readable directly.
+static BOOL rom_pickable(NSURL *u) {
+    if (!u.isFileURL) return NO;
+    if ([u startAccessingSecurityScopedResource]) return YES;
+    return [NSFileManager.defaultManager isReadableFileAtPath:u.path];
+}
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSString *picking = _picking;
+    _picking = nil;
     NSURL *u = urls.firstObject;
     if (!u) return;
-    if (![u.pathExtension.lowercaseString isEqualToString:@"xci"]) { [self fail:@"That isn't an .xci file."]; return; }
-    if (![u startAccessingSecurityScopedResource]) { [self fail:@"The file couldn't be opened."]; return; }
-    [self check:u.path bookmark:[u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil]];
+    BOOL keys = [picking isEqualToString:@"keys"];
+    if (![u.pathExtension.lowercaseString isEqualToString:keys ? @"keys" : @"xci"]) {
+        [self fail:keys ? @"That isn't a .keys file." : @"That isn't an .xci file."];
+        return;
+    }
+    if (!rom_pickable(u)) { [self fail:@"The file couldn't be opened."]; return; }
+    NSData *bm = [u bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+    if (keys) {
+        _pendingKeys = u.path, _pendingKeysBookmark = bm;
+        [self checkPending];
+    } else {
+        [self check:u.path bookmark:bm];
+    }
 }
-- (void)fail:(NSString *)msg {
-    _error.text = msg;
-    [_spin stopAnimating];
-    _choose.enabled = YES, _choose.alpha = 1;
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)picker {
+    _picking = nil;
     [self setNeedsLayout];
 }
-// The file must be an .xci the runtime can open, holding the game's title layout.
-- (void)check:(NSString *)path bookmark:(NSData *)bm {
-    _error.text = @"";
-    _choose.enabled = NO, _choose.alpha = 0.6;
+- (void)fail:(NSString *)msg {
+    _busy = NO;
+    _error.text = msg;
+    [_spin stopAnimating];
+    _choose.enabled = YES, _choose.alpha = 1, _keys.enabled = YES, _keys.alpha = 1;
+    [self setNeedsLayout];
+}
+// Both files are checked together: the .xci must open with prod.keys and hold the game's title layout.
+- (void)checkPending {
+    if (_busy) return;
+    if (!_pendingXci) {
+        _error.text = @"";
+        [self setNeedsLayout];
+        return;
+    }
+    NSString *keys = _pendingKeys ?: (getenv("NXRT_KEYS") ? @(getenv("NXRT_KEYS")) : nil);
+    if (!keys) {
+        _error.text = @"prod.keys is missing. Choose it to check your .xci file.";
+        [self setNeedsLayout];
+        __weak NxRomView *ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NxRomView *s = ws;
+            if (s && s->_pendingXci && !s->_pendingKeys && !getenv("NXRT_KEYS") && !s->_busy) [s pickKeys];
+        });
+        return;
+    }
+    NSString *path = _pendingXci;
+    NSData *bm = _pendingBookmark, *kbm = _pendingKeysBookmark;
+    _busy = YES, _error.text = @"";
+    _choose.enabled = NO, _choose.alpha = 0.6, _keys.enabled = NO, _keys.alpha = 0.6;
     [_spin startAnimating];
-    const char *keys = getenv("NXRT_KEYS");
-    NSString *k = keys ? @(keys) : nil;
+    [self setNeedsLayout];
+    __weak NxRomView *ws = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = NO;
-        if (k && !nx_content_try(path.fileSystemRepresentation, k.fileSystemRepresentation)) {
+        if (!nx_content_try(path.fileSystemRepresentation, keys.fileSystemRepresentation)) {
             uint64_t sz;
             uint8_t *t = nx_romfs_file("Common_Title_00.Nin_NX_NVN.blarc.zs", &sz);
             ok = t != NULL;
             free(t);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!ok) { [self fail:k ? @"That file isn't Tomodachi Life: Living the Dream (or it couldn't be read)." : @"prod.keys is missing."]; return; }
+            NxRomView *s = ws;
+            if (!s) return;
+            s->_busy = NO;
+            if (!ok) {
+                [s fail:@"Couldn't read that .xci with prod.keys. Check both files are for Tomodachi Life: Living the Dream (v1.0.0), then try again."];
+                return;
+            }
             if (bm) [ud() setObject:bm forKey:@"xci"];
+            if (kbm) [ud() setObject:kbm forKey:@"keys"];
             [ud() setBool:NO forKey:kUnmounted];
             setenv("NXRT_XCI", path.fileSystemRepresentation, 1);
+            setenv("NXRT_KEYS", keys.fileSystemRepresentation, 1);
+            if (s->_pendingKeys) nx_log("launcher: prod.keys added: %s", keys.UTF8String);
             nx_log("launcher: ROM added: %s", path.UTF8String);
-            [self->_spin stopAnimating];
-            self->_done(path);
+            s->_pendingXci = nil, s->_pendingBookmark = nil, s->_pendingKeys = nil, s->_pendingKeysBookmark = nil;
+            [s->_spin stopAnimating];
+            s->_done(path);
         });
     });
+}
+- (void)check:(NSString *)path bookmark:(NSData *)bm {
+    if (_busy) return;
+    _pendingXci = path, _pendingBookmark = bm;
+    [self checkPending];
 }
 @end
 UIView *nx_rom_view(UIViewController *host, void (^done)(NSString *xci)) {
