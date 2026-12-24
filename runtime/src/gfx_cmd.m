@@ -5276,6 +5276,91 @@ int gfx_pick_objects(float out[][2], float box[][4], unsigned char *valid, int m
     return g_pick_frame;
 }
 
+// NXRT_GLYPH_TRACE=1: sample actual atlas draws rather than guessing a dialogue
+// frame. Only record declared vertex attributes, never unrelated pool bytes.
+// The encode lock serializes these samples. Cap both sampling rate and log size.
+static int glyph_trace_frame(int frame) {
+    static int on = -1, last = -1;
+    if (on < 0) {
+        const char *v = getenv("NXRT_GLYPH_TRACE");
+        on = v && atoi(v);
+        if (on) nx_log("glyph-draw: tracing atlas draws");
+    }
+    if (!on) return 0;
+    if (last < 0 || frame < last || frame - last >= 15) last = frame;
+    return frame == last;
+}
+
+static void glyph_trace(int frame, long draw_id, uint64_t vs, uint64_t fs, const int *locs, int nattr,
+                        const OpDrawElem *de, const OpDrawArrays *da, int instances) {
+    enum { MAX_SAMPLES = 256, MAX_INDICES = 144, MAX_VERTS = 96 };
+    static uint64_t seen[MAX_SAMPLES];
+    static int total;
+    if (total >= MAX_SAMPLES) return;
+    int count = de ? de->count : da->count;
+    if (count <= 0) return;
+    int width = de ? (de->type == 2 ? 4 : de->type == 1 ? 2 : 1) : 0;
+    uint64_t avail = 0;
+    const uint8_t *ip = de ? nx_nvn_gpu_to_host(de->index_addr, &avail) : NULL;
+    int limit = MIN(count, MAX_INDICES);
+    if (de && (!ip || avail < (uint64_t)limit * width)) return;
+    static uint64_t vertices[MAX_VERTS];
+    int nv = 0;
+    for (int i = 0; i < limit && nv < MAX_VERTS; i++) {
+        uint32_t idx = i;
+        if (de) {
+            idx = 0;
+            memcpy(&idx, ip + i * width, width);
+            if (idx == (width == 4 ? 0xffffffffu : width == 2 ? 0xffffu : 0xffu)) continue;
+        }
+        int64_t v = (int64_t)idx + (de ? de->base_vertex : da->first);
+        if (v < 0) continue;
+        int k = 0;
+        while (k < nv && vertices[k] != (uint64_t)v) k++;
+        if (k == nv) vertices[nv++] = v;
+    }
+    // Hex preserves normalized colors, float positions, half UVs and packed formats.
+    // Each group is one attribute value, ordered by first vertex use (or instance).
+    static char lines[6][1024];
+    int rows = 0;
+    uint64_t key = vs ^ (fs * 31) ^ ((uint64_t)count << 32) ^ instances;
+    for (int j = 0; j < nattr && rows < 6; j++) {
+        int loc = locs[j];
+        if (loc < 0 || loc >= S.attr.n || loc >= 32) continue;
+        NvVAttr a = S.attr.a[loc];
+        int st = a.stream, bytes = vfmt_size(a.format);
+        if (st >= 14 || !bytes || bytes > 16 || !S.vb[st].addr) continue;
+        NvVStream stream = st < S.stream.n ? S.stream.s[st] : (NvVStream){0};
+        const uint8_t *p = nx_nvn_gpu_to_host(S.vb[st].addr, &avail);
+        if (!p) continue;
+        if (S.vb[st].size && S.vb[st].size < avail) avail = S.vb[st].size;
+        char *line = lines[rows++];
+        int used = snprintf(line, sizeof lines[0], "loc%d fmt%u stride%u div%u:", loc, (unsigned)a.format,
+                            stream.stride, stream.divisor);
+        int n = !stream.stride ? 1 : stream.divisor ? MIN(instances, MAX_VERTS) : nv;
+        for (int k = 0; k < n && used + 2 * bytes + 2 <= (int)sizeof lines[0]; k++) {
+            uint64_t v = !stream.stride ? 0 : stream.divisor ?
+                (uint64_t)(de ? de->base_instance : da->base_instance) + k / stream.divisor : vertices[k];
+            if (avail < (uint64_t)a.offset + bytes || (stream.stride && v > (avail - a.offset - bytes) / stream.stride)) break;
+            const uint8_t *value = p + v * stream.stride + a.offset;
+            line[used++] = ' ';
+            for (int b = 0; b < bytes; b++) {
+                static const char hex[] = "0123456789abcdef";
+                line[used++] = hex[value[b] >> 4];
+                line[used++] = hex[value[b] & 15];
+            }
+        }
+        line[used] = 0;
+        for (int k = 0; k < used; k++) key = (key ^ (uint8_t)line[k]) * 1099511628211ull;
+    }
+    for (int i = 0; i < total; i++) if (seen[i] == key) return;
+    seen[total++] = key;
+    nx_log("glyph-draw: frame %d #%ld vs %016llx fs %016llx count %d inst %d sampled %d scissor %d %g,%g %gx%g depth %d",
+           frame, draw_id, (unsigned long long)vs, (unsigned long long)fs, count, instances, nv,
+           S.has_scissor, S.scissor.x, S.scissor.y, S.scissor.w, S.scissor.h, S.ds.dt);
+    for (int i = 0; i < rows; i++) nx_log("glyph-draw: %s", lines[i]);
+}
+
 static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, uint64_t st_t);
 static void draw(const OpDrawElem *de, const OpDrawArrays *da) {
     if (!stagetime()) { draw_body(de, da, 0, 0); return; }
@@ -5555,6 +5640,8 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
     ST_MARK(ST_BIND_VS);
     if (fs) bind_stage(1, fs, pfs, nil);
     ST_MARK(ST_BIND_FS);
+    if (g_glyph_draw && glyph_trace_frame(g_gfx_frame))
+        glyph_trace(g_gfx_frame, frame_draws - 1, pvs->hash, pfs ? pfs->hash : 0, vs->attr_loc, vs->nattr, de, da, instances);
     // vertex streams
     static __strong id<MTLBuffer> zerobuf;   // (a buffer, not setBytes: see bind_stage's support buffer)
     if (!zerobuf) zerobuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
