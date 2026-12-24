@@ -143,10 +143,14 @@ static void load_fonts(void) {
 }
 
 static void request_load(SvcObj *o, IpcReq *rq, IpcResp *rs) { load_fonts(); }
+// This service loads synchronously. Once load_fonts returns there is no
+// pending work, even if the XCI lacks system fonts. Returning "loading"
+// here makes the SDK poll forever. Sizes and the priority list describe
+// which fonts actually exist.
 static void load_state(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     load_fonts();
     uint32_t t = IN(uint32_t, 0);
-    OUT(rs, (uint32_t)(t < NFONTS && g_size[t] != 0));
+    OUT(rs, (uint32_t)(t < NFONTS));
 }
 static void get_size(SvcObj *o, IpcReq *rq, IpcResp *rs) {
     load_fonts();
@@ -175,7 +179,7 @@ static void get_in_order(SvcObj *o, IpcReq *rq, IpcResp *rs) {
         ((uint32_t *)bufs[2].addr)[n] = g_size[t];
         n++;
     }
-    OUT(rs, (uint8_t)(n != 0));
+    OUT(rs, (uint8_t)1);  // finished, possibly with an empty list
     uint8_t pad[3] = {0};
     ipc_push_raw(rs, pad, 3);
     OUT(rs, n);

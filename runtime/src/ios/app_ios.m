@@ -28,6 +28,7 @@ int nx_game_width(void);                                 // ui_touch.c: 1280, or
 static void (*g_guest_main)(void);
 
 static void *guest_thread(void *arg) {
+    nx_log("ios: guest thread started");
     g_guest_main();
     return NULL;
 }
@@ -443,6 +444,18 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
 }
 // Asks for whatever is still missing (Files picker), then starts the game.
 - (void)next {
+#ifdef NXRT_EMBED
+    // embed.py --empty leaves the entire rtld text zero, with no hook stubs.
+    extern uint8_t nx_img_rtld[];
+    static const uint8_t empty[64] = {0};
+    if (!memcmp(nx_img_rtld, empty, sizeof empty)) {
+        nx_log("ios: missing embedded game entry point");
+        [self say:@"This app is missing the game code.\nBuild a new IPA with tomodachi.nxport in Packager, then install the IPA it creates."];
+        _label.userInteractionEnabled = NO;
+        _started = 1;
+        return;
+    }
+#endif
     NSString *want = !getenv("NXRT_XCI") ? @"xci" : !getenv("NXRT_KEYS") ? @"keys" : nil;
     if ([want isEqualToString:@"xci"] && nx_launcher_enabled()) {   // first launch / Remove ROM: the ROM screen
         if (_rom) return;
@@ -581,6 +594,9 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     }
 }
 - (void)startGame {
+    void nx_watchdog_begin_boot(void);
+    nx_watchdog_begin_boot();
+    nx_log("ios: starting game, background=%d", g_gfx_background);
     display_defaults();
     nx_controls_start(self.view, _game);
     _quick = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -597,6 +613,7 @@ static UIButton *glass_pill(NSString *title, NSString *symbol, CGFloat width) {
     if (nx_launcher_enabled() && nx_launcher_fps_counter()) [self fpsCounter];
     [self uitestPresses];
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *t) { [self pollBack]; }];
+    nx_log("ios: initializing Metal");
     gfx_init();
     CAMetalLayer *layer = (CAMetalLayer *)_game.layer;
     layer.device = g_dev;

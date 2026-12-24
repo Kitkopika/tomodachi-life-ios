@@ -451,7 +451,7 @@ static void *pcdump_thread(void *arg) {
 }
 
 // Freeze watchdog (NXRT_WATCHDOG=<seconds>, default 5, 0 = off): when no frame has been presented for that long
-// (after the first frame, app in the foreground), log every thread: guest id/priority/core, registers and a
+// (during game startup or playback, app in the foreground), log every thread: guest id/priority/core, registers and a
 // frame-pointer backtrace (guest code as module+offset, host code as image+offset for atos against the dSYM), then
 // the emulated cores' owners/waiters and the GPU queue. Again after 4x as long: the same pcs = a deadlock, moving
 // pcs = a spin. Threads are suspended only while their registers and stack records are copied (no locks, no
@@ -529,6 +529,10 @@ static void watchdog_dump(int pass, double secs) {
     nx_cores_dump();
     gfx_watchdog_dump();
 }
+// The launcher can stay open indefinitely. Only time frame zero after Play.
+static _Atomic int booting;
+void nx_watchdog_begin_boot(void) { booting = 1; }
+
 static void *watchdog_thread(void *arg) {
     int limit = 0, last = -1, dumps = 0;
     uint64_t since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -537,17 +541,23 @@ static void *watchdog_thread(void *arg) {
         sleep(1);
         int f = g_gfx_frame;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (f && !limit) {   // read at the first frame: iOS sets env.txt values after the handlers are installed
+        if (!f && !booting) {
+            since = now;
+            continue;
+        }
+        if (!limit) {   // iOS sets env.txt values after the handlers are installed
             limit = getenv("NXRT_WATCHDOG") ? atoi(getenv("NXRT_WATCHDOG")) : 5;
             if (limit <= 0) return NULL;
         }
-        if (f != last || !f || g_gfx_background) {
+        if (f != last || g_gfx_background) {
             if (dumps && f != last) nx_log("watchdog: frames resumed (frame %d) after %.1f s", f, (now - since) / 1e9);
             last = f, since = now, dumps = 0;
             continue;
         }
         double secs = (now - since) / 1e9;
-        if (dumps < 2 && secs >= (dumps ? 4.0 : 1.0) * limit) watchdog_dump(++dumps, secs);
+        // Allow extra time for cold shader compilation before the first present.
+        int threshold = !f && limit < 30 ? 30 : limit;
+        if (dumps < 2 && secs >= (dumps ? 4.0 : 1.0) * threshold) watchdog_dump(++dumps, secs);
     }
     return NULL;
 }
