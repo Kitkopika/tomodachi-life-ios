@@ -37,8 +37,6 @@ jobs:
       matrix:
         host: ${{ fromJSON(inputs.runner == 'compare' && '["macos-26-intel","macos-26"]' || format('["{0}"]', inputs.runner || 'macos-26-intel')) }}
     runs-on: ${{ matrix.host }}
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
@@ -67,7 +65,13 @@ jobs:
           dotnet --version
 
           echo "TOOLCHAIN=$( (xcodebuild -version; xcrun --sdk iphoneos --show-sdk-build-version; dotnet --version) | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          # Installing ccache can build CMake from source on Intel runners.
+          if command -v ccache >/dev/null && CCACHE_DIR="$RUNNER_TEMP/ccache" ccache --zero-stats; then
+            echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+            echo "CCACHE=ccache" >> "$GITHUB_ENV"
+          else
+            echo "Building directly with clang"
+          fi
           echo "NUGET_PACKAGES=$RUNNER_TEMP/nx-nuget" >> "$GITHUB_ENV"
 
       - name: Restore shader translator
@@ -87,6 +91,7 @@ jobs:
           key: nuget-v1-${{ matrix.host }}-${{ env.TOOLCHAIN }}-${{ hashFiles('runtime/xlat/*.csproj') }}
 
       - name: Cache compiled runtime objects
+        if: env.CCACHE == 'ccache'
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -101,12 +106,10 @@ jobs:
         env:
           XLAT_CACHED: ${{ steps.xlat.outputs.cache-hit }}
         run: |
-          command -v ccache || brew install ccache
-          ccache --zero-stats
           start=$SECONDS
-          make -C ios -j3 pack CCACHE=ccache SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          make -C ios -j3 pack CCACHE="${CCACHE:-}" SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           echo "Runner ${{ matrix.host }} ($(uname -m)), make pack $((SECONDS-start))s, translator cache ${XLAT_CACHED:-miss}" >> "$GITHUB_STEP_SUMMARY"
-          ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -n "${CCACHE:-}" ]]; then ccache --show-stats >> "$GITHUB_STEP_SUMMARY" || true; fi
 
       - name: Verify signed app and port pack
         working-directory: ios/build
