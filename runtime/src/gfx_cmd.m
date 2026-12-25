@@ -5277,7 +5277,7 @@ int gfx_pick_objects(float out[][2], float box[][4], unsigned char *valid, int m
 }
 
 // NXRT_GLYPH_TRACE=1: sample actual atlas draws rather than guessing a dialogue
-// frame. Only record declared vertex attributes, never unrelated pool bytes.
+// frame. Only record declared shader inputs, never unrelated pool bytes.
 // The encode lock serializes these samples. Cap both sampling rate and log size.
 static int glyph_trace_frame(int frame) {
     static int on = -1, last = -1;
@@ -5292,8 +5292,8 @@ static int glyph_trace_frame(int frame) {
 }
 
 static void glyph_trace(int frame, long draw_id, uint64_t vs, uint64_t fs, const int *locs, int nattr,
-                        const OpDrawElem *de, const OpDrawArrays *da, int instances) {
-    enum { MAX_SAMPLES = 256, MAX_INDICES = 144, MAX_VERTS = 96 };
+                        int nc, const int *slots, const int *reach, const OpDrawElem *de, const OpDrawArrays *da, int instances) {
+    enum { MAX_SAMPLES = 1024, MAX_INDICES = 144, MAX_VERTS = 96 };
     static uint64_t seen[MAX_SAMPLES];
     static int total;
     if (total >= MAX_SAMPLES) return;
@@ -5353,12 +5353,53 @@ static void glyph_trace(int frame, long draw_id, uint64_t vs, uint64_t fs, const
         line[used] = 0;
         for (int k = 0; k < used; k++) key = (key ^ (uint8_t)line[k]) * 1099511628211ull;
     }
+    // Text uses one unit quad. Include the vertex uniforms in the identity
+    // so different strings of the same length survive deduplication.
+    enum { CAP = 4096 };
+    static uint8_t data[CAP];
+    int start[25] = {0};
+    int base = de ? de->base_instance : da->base_instance;
+    key ^= (uint64_t)(uint32_t)base << 32;
+    nc = MIN(nc, 24);
+    for (int i = 0; i < nc; i++) {
+        int slot = slots[i];
+        start[i + 1] = start[i];
+        if (slot < 3 || slot >= 19 || reach[i] <= 0) continue;
+        const OpBuf *u = &S.ubo[0][slot - 3];
+        uint64_t av = 0;
+        const void *p = u->addr ? nx_nvn_gpu_to_host(u->addr, &av) : NULL;
+        if (!p || !u->size) continue;
+        int n = MIN(CAP - start[i], MIN(2048, reach[i]));
+        if (av < (uint64_t)n) n = (int)av;
+        if (u->size < (uint64_t)n) n = (int)u->size;
+        if (!n) continue;
+        memcpy(data + start[i], p, n);
+        start[i + 1] += n;
+        key = (key ^ slot ^ (n << 8)) * 1099511628211ull;
+        for (int j = start[i]; j < start[i + 1]; j++) key = (key ^ data[j]) * 1099511628211ull;
+    }
     for (int i = 0; i < total; i++) if (seen[i] == key) return;
     seen[total++] = key;
     nx_log("glyph-draw: frame %d #%ld vs %016llx fs %016llx count %d inst %d sampled %d scissor %d %g,%g %gx%g depth %d",
            frame, draw_id, (unsigned long long)vs, (unsigned long long)fs, count, instances, nv,
            S.has_scissor, S.scissor.x, S.scissor.y, S.scissor.w, S.scissor.h, S.ds.dt);
     for (int i = 0; i < rows; i++) nx_log("glyph-draw: %s", lines[i]);
+    for (int i = 0; i < nc; i++) {
+        if (slots[i] < 3 || slots[i] >= 19) continue;
+        nx_log("glyph-ubo: base %d c%d size %llu reach %d sampled %d", base, slots[i],
+               (unsigned long long)S.ubo[0][slots[i] - 3].size, reach[i], start[i + 1] - start[i]);
+        for (int j = start[i]; j < start[i + 1]; j += 128) {
+            char line[257];
+            int n = MIN(128, start[i + 1] - j);
+            for (int k = 0; k < n; k++) {
+                unsigned v = data[j + k];
+                line[k * 2] = "0123456789abcdef"[v >> 4];
+                line[k * 2 + 1] = "0123456789abcdef"[v & 15];
+            }
+            line[n * 2] = 0;
+            nx_log("glyph-ubo: +%d %s", j - start[i], line);
+        }
+    }
 }
 
 static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, uint64_t st_t);
@@ -5641,7 +5682,8 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
     if (fs && !bind_stage(1, fs, pfs, nil)) { g_stats_skipped++; return; }
     ST_MARK(ST_BIND_FS);
     if (g_glyph_draw && glyph_trace_frame(g_gfx_frame))
-        glyph_trace(g_gfx_frame, frame_draws - 1, pvs->hash, pfs ? pfs->hash : 0, vs->attr_loc, vs->nattr, de, da, instances);
+        glyph_trace(g_gfx_frame, frame_draws - 1, pvs->hash, pfs ? pfs->hash : 0, vs->attr_loc, vs->nattr,
+                    vs->ncb, vs->cb_slot, vs->cb_reach, de, da, instances);
     // vertex streams
     static __strong id<MTLBuffer> zerobuf;   // (a buffer, not setBytes: see bind_stage's support buffer)
     if (!zerobuf) zerobuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
