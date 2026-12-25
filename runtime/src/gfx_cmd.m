@@ -5684,13 +5684,63 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
     if (g_glyph_draw && glyph_trace_frame(g_gfx_frame))
         glyph_trace(g_gfx_frame, frame_draws - 1, pvs->hash, pfs ? pfs->hash : 0, vs->attr_loc, vs->nattr,
                     vs->ncb, vs->cb_slot, vs->cb_reach, de, da, instances);
+    // Test for reuse of CPU-written text records before Metal consumes them.
+    // Trace mode 1 snapshots small, explicitly sized vertex storage ranges.
+    // Mode 2 records the same inputs while leaving the original bindings live.
+    if (g_glyph_draw && (pvs->hash == 0x00390e6199105cbaULL || pvs->hash == 0x887f254c8f33c603ULL)) {
+        static int mode = -1;
+        if (mode < 0) mode = ENV("NXRT_GLYPH_TRACE") ? atoi(ENV("NXRT_GLYPH_TRACE")) : 0;
+        if (mode > 0) {
+            static unsigned samples;
+            int trace = glyph_trace_frame(g_gfx_frame) && samples < 1024;
+            if (trace) {
+                samples++;
+                nx_log("glyph-storage: frame %d #%ld inst %d buffers %d", g_gfx_frame, frame_draws - 1, instances, vs->nsb);
+            }
+            for (int i = 0; i < vs->nsb; i++) {
+                uint64_t addr, size, limit;
+                if (!ssbo_range(0, vs, i, &addr, &size, &limit)) continue;
+                int slot = vs->sb_binding[i], stream = 29 - slot;
+                int stale = stream >= 0 && stream < 14 && S.vb[stream].addr && !g_vb_fetch[stream];
+                uint64_t avail = 0;
+                const uint8_t *p = nx_nvn_gpu_to_host(addr, &avail);
+                size_t n = p ? MIN(size, MIN(limit, avail)) : 0;
+                int copied = 0;
+                if (mode == 1 && n && n == size && n <= ARENA_SLACK && slot >= 16 && slot < 30) {
+                    NSUInteger offset = 0;
+                    id<MTLBuffer> copy = arena_copy(p, n, &offset);
+                    if (copy) {
+                        eb_buffer(0, copy, offset, slot);
+                        p = (const uint8_t *)copy.contents + offset;
+                        copied = 1;
+                    }
+                }
+                if (!trace) continue;
+                nx_log("glyph-storage: slot %d size %llu stale %d copied %d", slot, (unsigned long long)size, stale, copied);
+                n = MIN(n, (size_t)2048);
+                for (size_t j = 0; j < n; j += 128) {
+                    char line[257];
+                    size_t len = MIN(n - j, (size_t)128);
+                    for (size_t k = 0; k < len; k++) {
+                        unsigned v = p[j + k];
+                        line[2 * k] = "0123456789abcdef"[v >> 4];
+                        line[2 * k + 1] = "0123456789abcdef"[v & 15];
+                    }
+                    line[2 * len] = 0;
+                    nx_log("glyph-storage: +%zu %s", j, line);
+                }
+            }
+        }
+    }
     // vertex streams
     static __strong id<MTLBuffer> zerobuf;   // (a buffer, not setBytes: see bind_stage's support buffer)
     if (!zerobuf) zerobuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
     if (!zerobuf) { g_stats_skipped++; return; }
     eb_buffer(0, zerobuf, 0, 30);
     for (int s = 0; s < 14 && s < 32; s++) {
-        if (!S.vb[s].addr) continue;
+        // Unused streams retain bindings from earlier draws. Their Metal slots
+        // (29 - s) can now belong to the vertex shader's storage buffers.
+        if (!g_vb_fetch[s] || !S.vb[s].addr) continue;
         NSUInteger off = 0;
         __unsafe_unretained id<MTLBuffer> b = buf_for(S.vb[s].addr, &off);   // see bind_stage
         if (b && g_vb_need[s]) b = arena_store((const uint8_t *)b.contents + off, S.vb[s].size, g_vb_need[s], &off);
