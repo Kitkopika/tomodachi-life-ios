@@ -4007,36 +4007,26 @@ static NSMutableArray<id<MTLBuffer>> *A_used;     // chunks used by the command 
 static id<MTLBuffer> A_buf;
 static NSUInteger A_off;
 
-static id<MTLBuffer> arena_copy(const void *src, size_t n, NSUInteger *off) {
-    n = MIN(n, (size_t)ARENA_SLACK);
-    if (!A_buf || A_off + n > ARENA_CHUNK - ARENA_SLACK) {
-        pthread_mutex_lock(&g_arena_lock);
-        A_buf = g_arena_free.lastObject;
-        if (A_buf) [g_arena_free removeLastObject];
-        pthread_mutex_unlock(&g_arena_lock);
-        if (!A_buf) {
-            A_buf = [g_dev newBufferWithLength:ARENA_CHUNK options:MTLResourceStorageModeShared];
-            g_arena_miss++, g_arena_miss_stat++;
-            if (g_arena_keep < ARENA_KEEP_MAX) g_arena_keep++;
-        }
-        [A_used addObject:A_buf];
-        A_off = 0;
-    }
-    *off = A_off;
-    memcpy((uint8_t *)A_buf.contents + A_off, src, n);
-    A_off = (A_off + n + 255) & ~(NSUInteger)255;   // Metal: constant buffer offsets 256-aligned on macOS
-    return A_buf;
-}
-
-// Zero-padded copy of a vertex stream: the bound `size` bytes, then zeros up to `need` (see validate_draw).
-static id<MTLBuffer> arena_vertex_pad(const void *src, size_t size, size_t need, NSUInteger *off) {
+static id<MTLBuffer> arena_store(const void *src, size_t size, size_t need, NSUInteger *off) {
+    // Drop only work that cannot be staged. Never enqueue nil or reuse an
+    // in-flight chunk. Retry a failed allocation on the next command buffer.
+    static uint64_t failed = UINT64_MAX;
+    if (!src || size > need || need > ARENA_CHUNK - ARENA_SLACK || !A_used) return nil;
     if (!A_buf || A_off + need > ARENA_CHUNK - ARENA_SLACK) {
+        if (failed == g_ring_n) return nil;
         pthread_mutex_lock(&g_arena_lock);
         A_buf = g_arena_free.lastObject;
         if (A_buf) [g_arena_free removeLastObject];
         pthread_mutex_unlock(&g_arena_lock);
         if (!A_buf) {
             A_buf = [g_dev newBufferWithLength:ARENA_CHUNK options:MTLResourceStorageModeShared];
+            if (!A_buf) {
+                failed = g_ring_n;
+                static unsigned warnings;
+                extern volatile int g_gfx_frame;
+                if (warnings++ < 8) nx_log("gfx: upload arena unavailable at frame %d, request %zu bytes", g_gfx_frame, need);
+                return nil;
+            }
             g_arena_miss++, g_arena_miss_stat++;
             if (g_arena_keep < ARENA_KEEP_MAX) g_arena_keep++;
         }
@@ -4045,9 +4035,14 @@ static id<MTLBuffer> arena_vertex_pad(const void *src, size_t size, size_t need,
     }
     *off = A_off;
     memcpy((uint8_t *)A_buf.contents + A_off, src, size);
-    memset((uint8_t *)A_buf.contents + A_off + size, 0, need - size);
+    if (size < need) memset((uint8_t *)A_buf.contents + A_off + size, 0, need - size);
     A_off = (A_off + need + 255) & ~(NSUInteger)255;
     return A_buf;
+}
+
+static id<MTLBuffer> arena_copy(const void *src, size_t n, NSUInteger *off) {
+    n = MIN(n, (size_t)ARENA_SLACK);
+    return arena_store(src, n, n, off);
 }
 
 // ---- storage buffers ----------------------------------------------------------------------
@@ -4487,7 +4482,7 @@ static void eb_sampler(int fs, __unsafe_unretained id<MTLSamplerState> smp, int 
 // encoder ce (stage 5).
 #define SET_BUFFER(b, off, i) (ce ? [ce setBuffer:(b) offset:(off) atIndex:(i)] : eb_buffer(!vs, (b), (off), (i)))
 #define SET_BYTES(p, n, i) (ce ? [ce setBytes:(p) length:(n) atIndex:(i)] : eb_bytes(!vs, (p), (n), (i), NULL))
-static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStage *pst, __unsafe_unretained id<MTLComputeCommandEncoder> ce) {
+static int bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStage *pst, __unsafe_unretained id<MTLComputeCommandEncoder> ce) {
     if (ce) g_resolve_serial++;   // a dispatch: its own bindings (stage_texture_sw's memo)
     BOOL vs = stage == 0;
     static float support[1392 / 4];
@@ -4501,6 +4496,7 @@ static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStag
         // driver allocate new encoder memory (a kernel call) at pass ends.
         static __strong id<MTLBuffer> supbuf;
         if (!supbuf) supbuf = [g_dev newBufferWithBytes:support length:sizeof support options:MTLResourceStorageModeShared];
+        if (!supbuf) return 0;
         if (ce) [ce setBuffer:supbuf offset:0 atIndex:0];
         else eb_buffer(!vs, supbuf, 0, 0);
     }
@@ -4518,6 +4514,7 @@ static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStag
             }
             NSUInteger off;
             id<MTLBuffer> b = arena_copy(d0, sizeof d0, &off);
+            if (!b) return 0;
             SET_BUFFER(b, off, sh->cb_binding[i]);
             continue;
         }
@@ -4563,6 +4560,7 @@ static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStag
             // Metal wants a 256-aligned offset: bind a copy of the bound range from the upload arena.
             b = arena_copy((const uint8_t *)b.contents + off, MIN(size ? size : 0x10000, b.length - off), &off);
         }
+        if (!b) return 0;
         SET_BUFFER(b, off, sh->cb_binding[i]);
     }
     if (sh->nsb)   // (the blocks cost even when unused)
@@ -4631,6 +4629,7 @@ static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStag
             else eb_sampler(!vs, smp, b % 16);
             NSUInteger off;
             id<MTLBuffer> mb = arena_copy(map, sizeof map, &off);
+            if (!mb) return 0;
             SET_BUFFER(mb, off, 30);
             continue;
         }
@@ -4726,6 +4725,7 @@ static void bind_stage(int stage, __unsafe_unretained NxShader *sh, const NxStag
         if (ce) [ce setTexture:t atIndex:b], [ce setSamplerState:smp atIndex:b % 16];
         else eb_texture(!vs, t, b), eb_sampler(!vs, smp, b % 16);
     }
+    return 1;
 }
 #undef SET_BUFFER
 #undef SET_BYTES
@@ -5636,25 +5636,27 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
     [E setScissorRect:(MTLScissorRect){(NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh}];
     ST_MARK(ST_STATE);
     g_glyph_draw = 0;
-    bind_stage(0, vs, pvs, nil);
+    if (!bind_stage(0, vs, pvs, nil)) { g_stats_skipped++; return; }
     ST_MARK(ST_BIND_VS);
-    if (fs) bind_stage(1, fs, pfs, nil);
+    if (fs && !bind_stage(1, fs, pfs, nil)) { g_stats_skipped++; return; }
     ST_MARK(ST_BIND_FS);
     if (g_glyph_draw && glyph_trace_frame(g_gfx_frame))
         glyph_trace(g_gfx_frame, frame_draws - 1, pvs->hash, pfs ? pfs->hash : 0, vs->attr_loc, vs->nattr, de, da, instances);
     // vertex streams
     static __strong id<MTLBuffer> zerobuf;   // (a buffer, not setBytes: see bind_stage's support buffer)
     if (!zerobuf) zerobuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (!zerobuf) { g_stats_skipped++; return; }
     eb_buffer(0, zerobuf, 0, 30);
     for (int s = 0; s < 14 && s < 32; s++) {
         if (!S.vb[s].addr) continue;
         NSUInteger off = 0;
         __unsafe_unretained id<MTLBuffer> b = buf_for(S.vb[s].addr, &off);   // see bind_stage
-        if (b && g_vb_need[s]) b = arena_vertex_pad((const uint8_t *)b.contents + off, S.vb[s].size, g_vb_need[s], &off);
+        if (b && g_vb_need[s]) b = arena_store((const uint8_t *)b.contents + off, S.vb[s].size, g_vb_need[s], &off);
         // Guest UI scratch buffers may be recycled before Metal executes. Preserve
         // the validated prefix including baseVertex, without truncating large streams.
         else if (b && g_glyph_draw && g_vb_fetch[s] && g_vb_fetch[s] <= ARENA_SLACK && g_vb_fetch[s] <= b.length - off)
             b = arena_copy((const uint8_t *)b.contents + off, g_vb_fetch[s], &off);
+        if (!b && g_vb_fetch[s]) { g_stats_skipped++; return; }
         if (b) eb_buffer(0, b, off, 29 - s);
     }
     if (de) {
@@ -5673,6 +5675,7 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
             if (bytes <= ARENA_SLACK && bytes <= ib.length - off)
                 ib = arena_copy((const uint8_t *)ib.contents + off, bytes, &off);
         }
+        if (!ib) { g_stats_skipped++; return; }
         [E drawIndexedPrimitives:prim indexCount:de->count
                        indexType:de->type == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                      indexBuffer:ib indexBufferOffset:off instanceCount:instances
@@ -5806,7 +5809,7 @@ static void dispatch(const OpDispatch *d) {
     passlog_event("compute", nil, nil);
     id<MTLComputeCommandEncoder> ce = prof_compute(pcs->hash);
     [ce setComputePipelineState:p];
-    bind_stage(5, cs, pcs, ce);
+    if (!bind_stage(5, cs, pcs, ce)) { [ce endEncoding]; g_cs_rejected++; return; }
     [ce dispatchThreadgroups:MTLSizeMake(d->x, d->y, d->z) threadsPerThreadgroup:MTLSizeMake(cs->local[0], cs->local[1], cs->local[2])];
     [ce endEncoding];
     g_cs_done++;
