@@ -685,6 +685,33 @@ typedef struct {
     uint16_t pstr[64][24];               // their text (glyph + label, e.g. "<A> Drop")
 } Scene;
 static Scene g_sc;
+// Share a copy, never a guest pointer, with the Metal encoder. Only request
+// extra scene scans while a dialogue draw is missing its glyphs.
+static pthread_mutex_t dialogue_lock = PTHREAD_MUTEX_INITIALIZER;
+static int dialogue_ticks;
+static char dialogue[257], pending_dialogue[257];
+int nx_dialogue_text(char *out, int count) {
+    pthread_mutex_lock(&dialogue_lock);
+    dialogue_ticks = 4;
+    int ok = count > 0 && count <= 256 && (int)strlen(dialogue) == count;
+    if (ok) memcpy(out, dialogue, count + 1);
+    pthread_mutex_unlock(&dialogue_lock);
+    return ok;
+}
+static void dialogue_copy(const uint16_t *s, unsigned len) {
+    if (!s || !len || len > 256) return;
+    char tmp[257];
+    unsigned n = 0;
+    for (unsigned i = 0; i < len && s[i]; i++) {
+        unsigned c = s[i];
+        if (c == '\r' || c == '\n') continue;
+        if (c == 0x2019 || c == 0x2018) c = 39;
+        if (c < 32 || c > 126) return;
+        tmp[n++] = (char)c;
+    }
+    tmp[n] = 0;
+    memcpy(pending_dialogue, tmp, n + 1);
+}
 static int g_scan_z;
 static void scan_one(const uint8_t *p, Scene *sc) {
     // Pane flag 0x80 (+0x58): set on every prompt, button box and cursor corner actually shown; the game's hidden
@@ -704,6 +731,10 @@ static void scan_one(const uint8_t *p, Scene *sc) {
     } else if (is_textbox(p)) {
         const uint16_t *str = *(const uint16_t *const *)(p + 0xd8);
         unsigned len = *(const uint16_t *)(p + 0x112);
+        if (sc == &g_sc && !strcmp(nm, "T_Text_00") && p[0x5a]) {
+            pane_rect(p, r);
+            if (r[1] >= 0 && r[3] < 360 && r[2] - r[0] > 500) dialogue_copy(str, len);
+        }
         int b = -1;
         for (unsigned k = 0; str && k < len && k < 8 && b < 0; k++) b = glyph_button(str[k]);
         if (b >= 0 && getenv("NXRT_FONTLOG")) {   // recon: which font class draws the button glyphs
@@ -1246,10 +1277,18 @@ tc_done:
     static int sc_frame;   // the Back flag, refreshed every 10 frames
     static double sc_t, sc_max;   // its cost on the render thread, logged every 300 frames
     static int sc_n;
-    if (frame - sc_frame >= 10) {
+    pthread_mutex_lock(&dialogue_lock);
+    int refresh = dialogue_ticks > 0;
+    if (refresh) dialogue_ticks--;
+    pthread_mutex_unlock(&dialogue_lock);
+    if (refresh || frame - sc_frame >= 10) {
         sc_frame = frame;
         double t0 = now_s();
+        pending_dialogue[0] = 0;
         scan(&g_sc);
+        pthread_mutex_lock(&dialogue_lock);
+        strcpy(dialogue, pending_dialogue);
+        pthread_mutex_unlock(&dialogue_lock);
         double dt = now_s() - t0;
         sc_t += dt, sc_n++;
         if (dt > sc_max) sc_max = dt;

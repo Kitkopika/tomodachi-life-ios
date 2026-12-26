@@ -15,6 +15,9 @@
 // Buffers are read in place: each memory pool is one zero-copy MTLBuffer.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#endif
 #import <objc/runtime.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -5402,6 +5405,88 @@ static void glyph_trace(int frame, long draw_id, uint64_t vs, uint64_t fs, const
     }
 }
 
+#if TARGET_OS_IPHONE
+// The dialogue engine sometimes emits a one-pixel placeholder at atlas
+// x=2.5 for every character, while still advancing the pen correctly.
+// Keep the game's positions, animation, colours, clipping and draw order.
+typedef struct { float w, h, x, y, u0, v0, u1, v1; uint32_t rest[8]; } DialogueQuad;
+_Static_assert(sizeof(DialogueQuad) == 64, "dialogue record stride");
+static int dialogue_missing(const DialogueQuad *q, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!(q[i].h >= 40 && q[i].h <= 90 && q[i].w > 0 && q[i].w < 100)) return 0;
+        if (q[i].w <= 1.1f && q[i].u0 == 2.5f / 4096 && q[i].u1 == 3.5f / 4096) return 1;
+    }
+    return 0;
+}
+static id<MTLTexture> dialogue_atlas(void) {
+    static id<MTLTexture> atlas;
+    if (atlas) return atlas;
+    extern UIFont *nx_ui_font(CGFloat, BOOL);
+    UIFont *font = nx_ui_font(52, YES);
+    if (!font) return nil;
+    enum { W = 1024, H = 384 };
+    uint8_t *pixels = calloc(W * H, 4);
+    if (!pixels) return nil;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, W, H, 8, W * 4, rgb,
+                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(rgb);
+    if (!ctx) { free(pixels); return nil; }
+    CGContextTranslateCTM(ctx, 0, H);
+    CGContextScaleCTM(ctx, 1, -1);
+    UIGraphicsPushContext(ctx);
+    NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:UIColor.whiteColor};
+    for (int i = 1; i < 95; i++) {
+        NSString *s = [NSString stringWithFormat:@"%c", 32 + i];
+        CGSize size = [s sizeWithAttributes:attrs];
+        CGRect cell = CGRectMake((i % 16) * 64, (i / 16) * 64, 64, 64);
+        CGContextSaveGState(ctx);
+        CGContextClipToRect(ctx, cell);
+        [s drawAtPoint:CGPointMake(cell.origin.x + 3, cell.origin.y + (64 - size.height) / 2) withAttributes:attrs];
+        CGContextRestoreGState(ctx);
+    }
+    UIGraphicsPopContext();
+    CGContextRelease(ctx);
+    // Match the original R8 texture view's (1,1,1,red) swizzle.
+    for (int i = 0; i < W * H; i++) memset(pixels + 4 * i, 255, 3);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                   width:W height:H mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    atlas = [g_dev newTextureWithDescriptor:desc];
+    [atlas replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:pixels bytesPerRow:W * 4];
+    free(pixels);
+    return atlas;
+}
+static void dialogue_repair(NxShader *vs, int n) {
+    if (n < 1 || n > 256 || vs->nsb != 1 || vs->sb_binding[0] != 16) return;
+    uint64_t addr, size, limit, avail = 0;
+    if (!ssbo_range(0, vs, 0, &addr, &size, &limit) || size != n * sizeof(DialogueQuad) || size > limit) return;
+    const DialogueQuad *src = nx_nvn_gpu_to_host(addr, &avail);
+    if (!src || avail < size || !dialogue_missing(src, n)) return;
+    extern int nx_dialogue_text(char *, int);
+    char text[257];
+    if (!nx_dialogue_text(text, n)) return;
+    id<MTLTexture> atlas = dialogue_atlas();
+    if (!atlas) return;
+    NSUInteger off = 0;
+    id<MTLBuffer> buf = arena_copy(src, size, &off);
+    if (!buf) return;
+    DialogueQuad *q = (DialogueQuad *)((uint8_t *)buf.contents + off);
+    for (int i = 0; i < n; i++) {
+        int cell = text[i] - 32;
+        q[i].w = q[i].h;
+        q[i].u0 = (cell % 16 * 64 + 0.5f) / 1024;
+        q[i].u1 = q[i].u0 + 63.f / 1024;
+        q[i].v0 = (cell / 16 * 64 + 63.5f) / 384;
+        q[i].v1 = q[i].v0 - 63.f / 384;
+    }
+    eb_buffer(0, buf, off, 16);
+    eb_texture(1, atlas, 0);
+    static unsigned hits;
+    if (hits++ < 5) nx_log("dialogue: repaired %d glyphs", n);
+}
+#endif
 static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, uint64_t st_t);
 static void draw(const OpDrawElem *de, const OpDrawArrays *da) {
     if (!stagetime()) { draw_body(de, da, 0, 0); return; }
@@ -5732,6 +5817,12 @@ static void draw_body(const OpDrawElem *de, const OpDrawArrays *da, int st_on, u
             }
         }
     }
+#if TARGET_OS_IPHONE
+    if (g_glyph_draw && !S.ds.dt && de && !de->base_instance && de->count == 6 &&
+        pvs->hash == 0x00390e6199105cbaULL && pfs && pfs->hash == 0x846698dce5b644e0ULL &&
+        (!ENV("NXRT_DIALOGUE_FIX") || atoi(ENV("NXRT_DIALOGUE_FIX"))))
+        dialogue_repair(vs, instances);
+#endif
     // vertex streams
     static __strong id<MTLBuffer> zerobuf;   // (a buffer, not setBytes: see bind_stage's support buffer)
     if (!zerobuf) zerobuf = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
